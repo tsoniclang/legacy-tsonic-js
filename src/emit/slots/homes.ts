@@ -1,9 +1,10 @@
+import { ExactBuilds } from "./arrays.js";
 import { Id } from "@base/identity/id";
 import type { IdList } from "@base/identity/list";
 import { type Uint32Vector, zeros } from "@base/identity/uint32-vector";
 import type { Body } from "@core/bodies/body";
 import { ClosureBuild } from "@core/operations/build";
-import { Protect } from "@core/operations/control";
+import { Leave, Protect } from "@core/operations/control";
 import type { Operation, OperationId, OperationRow } from "@core/operations/operation";
 import type { Parts } from "@core/operations/parts";
 import { type Place, type PlaceId, selector, TargetStep } from "@core/storage/place";
@@ -24,7 +25,7 @@ import { same } from "../adapters/helper.js";
 import { finished, Literals } from "./literal.js";
 import type { Outline } from "@program/rows/outline";
 import { ActionReads } from "./actions.js";
-import { directNext } from "../control/next.js";
+import { directNext } from "../frame/next.js";
 import type { Source } from "../frame/source.js";
 
 // Where a slot is declared, and how.
@@ -55,14 +56,15 @@ function assigned(source: Source, id: PlaceId): SlotId | null {
 }
 
 // The slots with a write that is not followed by the return of this slot, or with a finalizer in between.
-function delayed(code: Verified, literals: Literals): Uint32Vector {
+function delayed(source: Source, literals: Literals): Uint32Vector {
+    const code: borrow<Verified> = source.code;
     const rows: borrow<Body> = code.body;
     let result = zeros(rows.slotCount());
     for (let position: uint32 = 0; position < code.waitingCount(); position += 1) {
         const reason = code.waiting(new Id<Waiting>(position)).reason;
         if (!is<Returning>(reason)) continue;
         const value = reason.result;
-        if (is<Value>(value)) result.replace(value.slot.position, 1);
+        if (is<Value>(value) && source.layout.releasing.has(value.type)) result.replace(value.slot.position, 1);
     }
     for (let id = code.nextReached(0); id !== null; id = code.nextReached(id.position + 1)) {
         const operation = rows.row(id).operation;
@@ -88,6 +90,7 @@ function delayed(code: Verified, literals: Literals): Uint32Vector {
 
 // Finds the home of every slot. An input, the error of a handler and a nested temporary have none.
 export class Homes {
+    readonly arrays: ExactBuilds;
     // One more than the block of the first mention, or zero, and the position there.
     private blocks: Uint32Vector;
     private positions: Uint32Vector;
@@ -112,6 +115,7 @@ export class Homes {
     private placed: Uint32Vector;
 
     constructor(source: Source, projection: Projection, levels: Levels, outline: Outline) {
+        this.arrays = new ExactBuilds(source);
         const code: borrow<Verified> = source.code;
         const slots = code.body.slotCount();
         this.blocks = zeros(slots);
@@ -132,7 +136,7 @@ export class Homes {
         this.operations(source, levels, uses);
         for (let position: uint32 = 0; position < slots; position += 1) if (this.first(code, levels, position)) this.starts.replace(position, 1);
         this.pass(source);
-        const late = delayed(code, this.literals);
+        const late = delayed(source, this.literals);
         for (let position: uint32 = 0; position < slots; position += 1) {
             if (!isResult(code.body.slot(new Id<Slot>(position)))) continue;
             if (this.reads.at(position) === 0 && late.at(position) === 0) this.direct.replace(position, 1);
@@ -289,6 +293,11 @@ export class Homes {
             for (let input: uint32 = 0; input < inputs.count; input += 1) {
                 const slot = inputSlot(code, code.use(code.at(inputs, input)));
                 if (slot === null) continue;
+                const returned = is<Leave>(operation) ? finished(operation) : null;
+                if (returned !== null && returned.same(slot)) {
+                    this.mention(slot, levels, spot);
+                    continue;
+                }
                 if (object === null || !slot.same(object)) this.use(source, slot, levels, spot);
             }
             if (object !== null && !is<Write>(operation)) this.write(object, levels, id);

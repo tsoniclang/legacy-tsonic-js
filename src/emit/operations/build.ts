@@ -6,9 +6,9 @@ import type { TypeId } from "@types/rows/type-rows";
 import { Error, is, type mut, type uint32 } from "@platform/core";
 import { ArrayShape, ListShape } from "../../layout/model/shape.js";
 import { type Expression, FieldValue } from "../../tree/expression.js";
-import { keywordEmpty } from "../../tree/literal.js";
-import { arrayOf, zeroArray } from "../values/array.js";
-import { type ExpressionId, object } from "../frame/expression.js";
+import { keywordEmpty, keywordThis } from "../../tree/literal.js";
+import { arrayOf, emptyArray, emptyList, zeroArray } from "../values/array.js";
+import { type ExpressionId, integer, object } from "../frame/expression.js";
 import type { Frame } from "../frame/frame.js";
 import type { Homes } from "../slots/homes.js";
 import { fieldKeyed, fieldRow, incoming, keyField, Stored } from "../values/place.js";
@@ -43,6 +43,14 @@ function fieldsOf(frame: mut<Frame>, source: Source, type: TypeId, filled: boole
 
 function begin(frame: mut<Frame>, source: Source, homes: Homes, id: OperationId, operation: Begin): void {
     if (homes.literal(id)) return;
+    if (source.layout.classes.maker(operation.type) !== null) {
+        const value = frame.link.tree.expressions.add(keywordThis);
+        const slot = homes.receiver(operation.result);
+        if (source.boxed(slot) || frame.storage.has(slot) || source.nested(slot) || homes.returned(slot)) {
+            give(frame, source, homes, operation.result, new Stored(value, null));
+        } else frame.storage.place(slot, value);
+        return;
+    }
     const value = fieldsOf(frame, source, operation.type, false);
     give(frame, source, homes, operation.result, new Stored(value, null));
 }
@@ -92,12 +100,18 @@ export function build(frame: mut<Frame>, source: Source, homes: Homes, id: Opera
     } else if (is<Complete>(operation)) {
         if (homes.literal(id)) finish(frame, source, homes, id, operation.object);
     } else if (is<ArrayBuild>(operation)) {
-        const value = elements(frame, source, operation);
+        const count = homes.arrays.length(id);
+        const shape = source.layout.shapes.at(operation.type);
+        let value: ExpressionId;
+        if (count !== 0 && is<ListShape>(shape)) {
+            const size = integer(frame.link.tree, count);
+            value = emptyList(frame.link, shape, size);
+        } else value = elements(frame, source, operation);
         give(frame, source, homes, operation.result, new Stored(value, null));
     } else if (is<ArrayFill>(operation)) {
         const shape = source.layout.shapes.at(operation.type);
         if (!is<ArrayShape>(shape)) throw new Error("Expected an array");
-        const value = zeroArray(frame.link.tree, source.layout.shapes, shape);
+        const value = homes.arrays.length(id) !== 0 ? emptyArray(frame.link.tree, shape) : zeroArray(frame.link.tree, source.layout.shapes, shape);
         give(frame, source, homes, operation.result, new Stored(value, null));
     } else if (is<InterfaceBuild>(operation)) {
         const value = buildView(frame, source, operation);

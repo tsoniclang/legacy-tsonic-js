@@ -59,3 +59,38 @@ export function resizeList(list, count, value, copy, release) {
     if (release !== null) cutList(list, count, release);
     else if (list.length > count) list.length = count;
 }
+
+// A packed vector has the storage of its lanes. Neither side shares a
+// mutable array with the other, including when the lanes are typed.
+export function copyLanes(values) { return values.slice(); }
+
+export function loadLanes(result, slice, start) {
+    for (let index = 0; index < result.length; index += 1) result[index] = slice.data[slice.start + start + index];
+    return result;
+}
+
+export function gatherLanes(result, slice, positions) {
+    for (let index = 0; index < result.length; index += 1) result[index] = slice.data[slice.start + positions[index]];
+    return result;
+}
+
+export function storeLanes(value, slice, start) {
+    for (let index = 0; index < value.length; index += 1) slice.data[slice.start + start + index] = value[index];
+}
+
+// The writer checks the constructor name and the element domain together.
+export function typedArray(name, elements) { return new globalThis[name](elements); }
+export function listFrom(elements) { return Array.from(elements); }
+
+// SA presents the remaining capacity as an additional count. Ordinary
+// JavaScript arrays have no reserve operation. Their arguments still run.
+export function lengthOf(list) { return list.length; }
+export function pushItem(list, item) { list.push(item); }
+export function insertItem(list, index, item) { list.splice(index, 0, item); }
+export function popItem(list) { return list.length === 0 ? null : list.pop(); }
+export function reserveItems(list, additional) {}
+
+export function clearItems(list, release) {
+    if (release === null) list.length = 0;
+    else cutList(list, 0, release);
+}

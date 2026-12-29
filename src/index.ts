@@ -2,9 +2,8 @@ import { type float64, type ImplicitlyCopyable, invalidRange, is, isUint32, move
 import { createFloatCodec, packFloat } from "@platform/ieee";
 import { appendRow, createList, type List } from "@platform/list";
 import type { External, Module } from "@program/rows/boundary";
-import { SelectionIssue } from "@program/targets/selection/selection";
 import type { Program } from "@program/rows/program";
-import { JavaScriptChoices, type JavaScriptRequest, prepare } from "./selection/request.js";
+import { JavaScriptChoices, type JavaScriptRequest, PreparationIssue, prepare } from "./selection/request.js";
 import { plain } from "./layout/model/shape.js";
 import { emitProject, type JavaScriptEmission } from "./project/emission.js";
 import { conversionOf } from "./selection/conversion.js";
@@ -34,11 +33,11 @@ export function selectEntry(choices: mut<JavaScriptChoices>, entry: uint32): voi
 // one of two nullable fields without knowing any internal type id.
 export class JavaScriptPreparation {
     readonly request: origins<JavaScriptRequest | null, program>;
-    readonly issue: SelectionIssue | null;
+    readonly issue: PreparationIssue | null;
 
     constructor(program: Program, choices: JavaScriptChoices) {
         const result = prepare(program, choices);
-        if (is<SelectionIssue>(result)) {
+        if (is<PreparationIssue>(result)) {
             this.issue = result;
             this.request = null;
         } else {
@@ -66,6 +65,8 @@ export class ExternalSite implements ImplicitlyCopyable {
     readonly plain: boolean;
     readonly locations: boolean;
     readonly arity: uint32;
+    readonly runtime: string | null;
+    readonly foreign: boolean;
 
     constructor(program: Program, external: External) {
         const module: Module = program.module(external.module);
@@ -83,6 +84,8 @@ export class ExternalSite implements ImplicitlyCopyable {
         this.plain = this.method && plain(program, program.input(program.at(inputs, 0)).type);
         this.locations = loans !== 0;
         this.arity = inputs.count + loans;
+        this.runtime = external.rules.effects.runtime;
+        this.foreign = external.rules.effects.foreign !== null;
     }
 }
 
@@ -123,7 +126,7 @@ export function linkNothing(options: mut<JavaScriptOptions>, name: string): void
 export function linkNumber(options: mut<JavaScriptOptions>, name: string, value: float64): void {
     let codec = createFloatCodec();
     const bits = packFloat(codec, value, false);
-    options.links.field(name, false, new FloatLiteral(bits.high, bits.low, false));
+    options.links.field(name, false, new FloatLiteral(bits.word2, bits.word3, false));
 }
 
 export function emitJavaScript(request: JavaScriptRequest, options: JavaScriptOptions): JavaScriptEmission {

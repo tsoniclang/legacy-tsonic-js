@@ -11,7 +11,6 @@ import { printModule } from "../printer/module.js";
 import { RuntimeFiles } from "../runtime/files.js";
 import { InternalError } from "../selection/diagnostic.js";
 import { checkAsync } from "../selection/async.js";
-import { checkEntries } from "../selection/entries.js";
 import { checkExportNames } from "../selection/exports.js";
 import { selectLinks } from "../selection/library.js";
 import { Links } from "../selection/links.js";
@@ -21,7 +20,9 @@ import { type JavaScriptOptions, type Profile, profileWorker } from "../selectio
 import type { JavaScriptRequest } from "../selection/request.js";
 import { JavaScriptFile } from "./files.js";
 import { bindingRows, exportRows, type JavaScriptBinding, type JavaScriptExport } from "./manifest.js";
-import { startModule, startPath } from "./start.js";
+import { checkDriver, startModule, startPath } from "./start.js";
+
+export { JavaScriptFile } from "./files.js";
 
 // The thread that the output is for, and the file that starts an application.
 export class Startup implements ImplicitlyCopyable {
@@ -84,21 +85,24 @@ function translate(program: Program, layout: Layout, links: Links, runtime: mut<
         const tree = emitModule(program, layout, links, file, runtime);
         if (is<Refusal>(tree)) return tree;
         if (is<InternalError>(tree)) return move(tree);
-        const printed = printModule(tree);
-        const module = program.module(links.modules.at(file).module);
-        appendRow(files, new JavaScriptFile(links.modules.at(file).path, printed.text, module.language() ? null : module.path, printed.mappings));
+        let printed = printModule(tree);
+        const sources = move(printed.sources);
+        printed.sources = null;
+        appendRow(files, new JavaScriptFile(links.modules.at(file).path, printed.text, move(sources), printed.mappings));
     }
     return move(files);
 }
 
 export function emitProject(request: JavaScriptRequest, options: JavaScriptOptions): JavaScriptEmission {
     const program: borrow<Program> = request.program;
+    const driver = checkDriver(program, request.selection);
+    if (driver !== null) return refused(driver);
     const conflict = checkExportNames(program, request.selection.entries);
     if (conflict !== null) return refused(conflict);
     const attribute = checkAttributes(program, request.selection.attributes);
     if (attribute !== null) return refused(attribute);
     const layout = new Layout(program, request.selection, options.profile.same(profileWorker), options.test);
-    const functions = selectLinks(program, layout.shapes, request.externals, request.origins, options.links);
+    const functions = selectLinks(request, layout.shapes, options.links);
     if (is<Refusal>(functions)) return refused(functions);
     const owner = checkOwners(program, layout);
     if (owner !== null) return refused(owner);
@@ -106,8 +110,8 @@ export function emitProject(request: JavaScriptRequest, options: JavaScriptOptio
     if (waiting !== null) return refused(waiting);
     const modules = new OutputModules(program, request.selection);
     const links = new Links(program, request.selection.entries, request, move(modules), move(functions));
-    const entry = checkEntries(program, layout, request.selection.entries);
-    if (entry !== null) return refused(entry);
+    const exports = exportRows(program, layout, links, request.selection);
+    if (is<Refusal>(exports)) return refused(exports);
     let runtime = new RuntimeFiles();
     let files = translate(program, layout, links, runtime);
     if (is<Refusal>(files)) return refused(files);
@@ -115,14 +119,18 @@ export function emitProject(request: JavaScriptRequest, options: JavaScriptOptio
         const diagnostic = files.diagnostic;
         return new JavaScriptEmission(null, diagnostic, move(files));
     }
-    const exports = exportRows(program, links, request.selection.entries);
     const application = program.main !== null;
-    if (application) {
+    const start = request.selection.driver.start;
+    if (application && start !== null) {
+        const launch = links.launcher(start);
+        appendRow(files, startModule(launch.specifier, launch.name, false));
+    } else if (application) {
         const main = rowAt(request.selection.entries, 0);
         // The body of an `async` function has no result itself, so the signature says it.
         const result = program.types.at(program.instance(main.instance).signature.result).shape;
         const waits = is<LibraryType>(result) && result.family.same(libraryTask);
-        appendRow(files, startModule(rowAt(exports, 0), waits));
+        const entry = rowAt(exports, 0);
+        appendRow(files, startModule(entry.module, entry.name, waits));
     }
     const startup = new Startup(options.profile, application ? startPath : null);
     const bindings = bindingRows(program, request.externals, links.functions.rows);

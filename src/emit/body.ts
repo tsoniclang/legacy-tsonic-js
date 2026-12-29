@@ -1,10 +1,14 @@
+import { character } from "./values/text.js";
+import { LoopBody, LoopStep } from "@core/bodies/release";
+import { keywordThis } from "../tree/literal.js";
 import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import type { Block } from "@core/storage/block";
 import { type Build, ClosureBuild } from "@core/operations/build";
 import { Call } from "@core/operations/call";
 import type { Compute } from "@core/operations/compute";
-import { Advance, Background, Element as Position, Entry, Produce, Scalar, BreakExit, Choose, ContinueExit, type Control, Leave, Loop, Protect, ReturnExit, Scope, Start } from "@core/operations/control";
+import { Advance, Background, Element as Position, Produce, Scalar, BreakExit, Choose, ContinueExit, type Control, Leave, Loop,
+    Protect, ReturnExit, Scope, Start } from "@core/operations/control";
 import { type EdgeWay, wayEnded, wayNo, wayYes } from "@core/bodies/edge";
 import { rootScope, type ScopeId } from "@core/storage/marks";
 import type { Operation, OperationId } from "@core/operations/operation";
@@ -13,40 +17,41 @@ import type { SlotId } from "@core/storage/slot";
 import { Split } from "@core/operations/split";
 import { type Transfer, Write } from "@core/operations/transfer";
 import type { Verified } from "@core/bodies/verified";
-import type { List } from "@platform/list";
+import { appendRow, createList, type List, popRow, rowCount } from "@platform/list";
 import { inputSlot } from "../layout/model/input.js";
 import { type borrow, Error, is, move, type mut, type origins, type uint32 } from "@platform/core";
-import { runtimeErrorFrom } from "../runtime/catalog.js";
 import { inputNote } from "./attributes.js";
 import { Binding, type Label } from "../tree/binding.js";
 import { Arrow, Element, type FieldValue } from "../tree/expression.js";
 import { Routine } from "../tree/routine.js";
 import { Caught, Constant, Finalized, ForOf, If, Protect as Guarded, Raise, Return, type Statement, Variable } from "../tree/statement.js";
 import { build, reusesValue } from "./operations/build.js";
+import { Growth } from "./operations/growth.js";
 import { call, reusesInput } from "./operations/call.js";
 import type { Block as NativeBlock } from "../tree/block.js";
-import { Closing, unopened } from "./control/closing.js";
-import { type Captured, captured, install, owns, setRelease } from "./operations/closure.js";
+import { unopened } from "./control/closing.js";
+import { type Captured, captured, type CaptureEnd, captureEnd, install } from "./operations/closure.js";
 import { compute } from "./operations/compute.js";
 import { afterTest, countedStep, doWhile, headTest, Loops, repeat, separated, stepValue, unitCounter } from "./control/control.js";
 import type { Projection } from "@program/targets/control/releases";
-import { operatorAdd, operatorGreaterEqual } from "../tree/operator.js";
-import type { Expression } from "../tree/expression.js";
-import { ListShape, MapShape, SliceShape } from "../layout/model/shape.js";
-import { binary, invokeMember, type ExpressionId, integer, member, object, reference } from "./frame/expression.js";
+import { operatorAdd, operatorLess, operatorNot } from "../tree/operator.js";
+import { ListShape, SliceShape } from "../layout/model/shape.js";
+import { unary, binary, type ExpressionId, integer, member, object, reference } from "./frame/expression.js";
 import { Frame } from "./frame/frame.js";
 import type { Homes } from "./slots/homes.js";
 import { takeApart } from "./operations/parts.js";
-import { operand, slotValue, Stored, taken } from "./values/place.js";
+import { operand, Stored, taken } from "./values/place.js";
 import { Plan } from "./slots/plan.js";
 import type { Region } from "@program/targets/control/regions";
 import { assign, give, hold, keyName } from "./slots/result.js";
 import { Scopes } from "./control/scope.js";
 import { Source } from "./frame/source.js";
+import { stepFactory } from "./control/step.js";
 import { around, background, request, start, suspend, waits, type Written } from "./control/suspend.js";
-import { replace, Replacement, reusesObject, transfer, writtenValue } from "./operations/transfer.js";
+import { installation, reusesObject, transfer } from "./operations/transfer.js";
 import { Declarations } from "./slots/variable.js";
-import { delivered, ended, merge, type Part } from "./control/part.js";
+import { alternative } from "./control/depth.js";
+import { Alternative, delivered, ended, merge, type Part } from "./control/part.js";
 
 // Translates the operations of one body in their order.
 class Writer {
@@ -54,14 +59,12 @@ class Writer {
     private readonly source: borrow<Source, source>;
     private readonly projection: borrow<Projection, plan>;
     private scopes: origins<Scopes, source | plan>;
-    private closing: Closing;
     private readonly homes: borrow<Homes, plan>;
     private readonly declarations: Declarations;
     private loops: Loops;
+    private growth: Growth;
     private index: Id<Binding> | null;
-    // The item and iterable of the current loop, supplied by its Advance.
     private iteration: Constant | null;
-    // Where a returned loan puts its key.
     private out: Id<Binding> | null;
 
     constructor(frame: mut<Frame>, source: Source, plan: Plan) {
@@ -71,20 +74,24 @@ class Writer {
         this.homes = plan.homes;
         this.declarations = new Declarations(source, plan.levels, plan.homes);
         this.scopes = new Scopes(source, plan.projection);
-        this.closing = new Closing(source, plan.outline, plan.projection);
         this.iteration = null;
         this.index = null;
+        this.growth = new Growth(source);
         this.loops = new Loops(source.code.body.loopCount());
         this.out = null;
     }
 
-    // The parameters. A loan with a key has two, and a returned key has a place after them.
     parameters(this: mut<Writer>): IdList<Binding> {
         let result = new IdList<Binding>();
         const rows = this.source.code.body.inputs;
         const count = this.needed();
         for (let position: uint32 = 0; position < count; position += 1) {
             const slot = this.source.code.body.at(rows, position);
+            if (position === 0 && this.source.layout.classes.method(this.source.body)) {
+                const receiver = this.frame.link.tree.expressions.add(keywordThis);
+                hold(this.frame, this.source, slot, receiver);
+                continue;
+            }
             const name = this.source.name(slot);
             const binding = this.frame.link.tree.bindings.add(new Binding(name));
             inputNote(this.frame.link.tree, this.source, position, binding);
@@ -124,7 +131,7 @@ class Writer {
 
     start(this: mut<Writer>): NativeBlock | null {
         this.scopes.routes.flags.name(this.frame);
-        this.closing.declare(this.frame);
+        this.scopes.routes.prepareCatch(this.frame);
         return unopened(this.frame, this.scopes.routes);
     }
 
@@ -168,7 +175,7 @@ class Writer {
         for (let position: uint32 = 0; position < inputs.count; position += 1) {
             const slot = inputSlot(source.code, source.code.use(source.code.at(inputs, position)));
             if (slot === null) continue;
-            if (!source.nested(slot)) continue;
+            if (!source.nested(slot) && !this.homes.returned(slot)) continue;
             count += 1;
             if (source.addressed(slot)) count += 1;
         }
@@ -182,7 +189,7 @@ class Writer {
     }
 
     private operation(this: mut<Writer>, id: OperationId): void {
-        if (this.source.spared(id)) return;
+        if (this.source.spared(id) || this.growth.omitted(id)) return;
         this.frame.link.from(this.source.program, this.source.code.body.row(id).origin);
         if (!this.structured(id)) {
             this.scopes.before(this.frame, id);
@@ -211,28 +218,34 @@ class Writer {
         const operation = row.operation;
         if (this.reuses(id, operation)) this.frame.flush();
         this.take(id);
-        if (is<Write>(operation) && this.replaces(id)) {
-            const value = writtenValue(this.frame, this.source, operation);
-            const released = this.scopes.previous(this.frame, id);
-            const change = new Replacement(value, move(released), this.scopes.previousThrows(id));
-            replace(this.frame, this.source, this.homes, operation, change);
+        if (is<Write>(operation) && this.growth.gives(id)) {
+            const rows = this.growth.install(this.frame, this.source, id, operation);
+            if (this.replaces(id)) {
+                const store = this.frame.link.tree.block(rows);
+                this.scopes.replace(this.frame, id, store);
+            } else {
+                for (let i: uint32 = 0; i < rows.count(); i += 1) this.frame.include(rows.at(i));
+            }
+        } else if (is<Write>(operation) && this.replaces(id)) {
+            const store = installation(this.frame, this.source, this.homes, operation);
+            this.scopes.replace(this.frame, id, store);
         } else if (is<Transfer>(operation)) transfer(this.frame, this.source, this.homes, id, operation);
         else if (is<Compute>(operation)) compute(this.frame, this.source, this.homes, id, operation);
         else if (is<ClosureBuild>(operation)) this.closure(operation);
         else if (is<Build>(operation)) build(this.frame, this.source, this.homes, id, operation);
         else if (is<Parts>(operation)) takeApart(this.frame, this.source, this.homes, id, operation);
-        else if (is<Call>(operation)) call(this.frame, this.source, this.homes, id);
+        else if (is<Call>(operation)) call(this.frame, this.source, this.homes, id, this.growth);
         else if (is<Advance>(operation)) this.advance(id, operation);
         else if (is<Start>(operation)) start(this.frame, this.source, this.projection, id);
         else if (is<Background>(operation)) background(this.frame, this.source, operation);
-        else suspend(this.frame, this.source, this.homes, this.closing, id);
+        else suspend(this.frame, this.source, this.homes, id);
     }
 
     // Advance names the source and the item. The loop owns its header.
     private advance(this: mut<Writer>, id: OperationId, operation: Advance): void {
         const source = taken(this.frame, this.source, operation.source);
         const item = operation.item;
-        if (is<Position>(item)) {
+        if (is<Position>(item) || is<Scalar>(item)) {
             const binding = this.index;
             if (binding === null) throw new Error("Element without loop counter");
             const index = reference(this.frame.link.tree, binding);
@@ -240,10 +253,19 @@ class Writer {
             const counted = is<SliceShape>(shape) || is<ListShape>(shape) && shape.packed;
             const count = member(this.frame.link.tree, source, counted ? "count" : "length");
             const end = this.part(id, wayEnded, operation.end);
-            const test = binary(this.frame.link.tree, operatorGreaterEqual, index, count);
+            const less = binary(this.frame.link.tree, operatorLess, index, count);
+            const test = unary(this.frame.link.tree, operatorNot, less);
             const block = this.frame.link.tree.block(end.statements);
             this.frame.statement(new If(test, block, null));
-            give(this.frame, this.source, this.homes, item.at, new Stored(index, null));
+            if (is<Scalar>(item)) {
+                const code = character(this.frame, source, index);
+                give(this.frame, this.source, this.homes, item.value, new Stored(code, null));
+                return;
+            }
+            const slot = this.homes.receiver(item.at);
+            if (!this.source.nested(slot) && !this.source.boxed(slot) && !this.frame.storage.has(slot)
+                && !this.homes.returned(slot) && !this.homes.written(slot)) this.frame.storage.place(slot, index);
+            else give(this.frame, this.source, this.homes, item.at, new Stored(index, null));
             return;
         }
         if (is<Produce>(item) && !this.source.implicit(operation.source)) {
@@ -261,21 +283,9 @@ class Writer {
             return;
         }
         const binding = this.frame.link.tree.bindings.add(new Binding("item"));
-        let iterable = source;
-        if (is<Entry>(item)) {
-            const shape = this.source.layout.shapes.at(this.source.slot(operation.source).type);
-            if (is<MapShape>(shape) && shape.value !== null) iterable = invokeMember(this.frame.link.tree, source, "values", new IdList<Expression>());
-        }
-        this.iteration = new Constant(binding, iterable);
-        let value = reference(this.frame.link.tree, binding);
-        if (is<Scalar>(item)) {
-            let inputs = new IdList<Expression>();
-            inputs.append(integer(this.frame.link.tree, 0));
-            value = invokeMember(this.frame.link.tree, value, "codePointAt", inputs);
-        }
-        if (is<Entry>(item)) give(this.frame, this.source, this.homes, item.at, new Stored(value, null));
-        else if (is<Scalar>(item)) give(this.frame, this.source, this.homes, item.value, new Stored(value, null));
-        else if (is<Produce>(item)) give(this.frame, this.source, this.homes, item.value, new Stored(value, null));
+        this.iteration = new Constant(binding, source);
+        const value = reference(this.frame.link.tree, binding);
+        if (is<Produce>(item)) give(this.frame, this.source, this.homes, item.value, new Stored(value, null));
     }
 
     // The body of a closure has a frame of its own and uses the variables of this one.
@@ -285,16 +295,16 @@ class Writer {
         const inside = new Source(source.program, source.layout, code, source.layout.bodies.closure(operation.body), source.program.closure(operation.body).form);
         const plan = new Plan(inside);
         const captures = captured(this.frame, source, inside, plan.homes, operation);
-        const releasing = owns(captures);
+        const end = captureEnd(this.frame, inside, captures, source.program.closure(operation.body).type);
         let made: ExpressionId;
         if (source.program.kernels.deviceOnly(inside.body)) {
-            made = releasing ? object(this.frame.link.tree, new IdList<FieldValue>()) : integer(this.frame.link.tree, 0);
+            made = end !== null ? object(this.frame.link.tree, new IdList<FieldValue>()) : integer(this.frame.link.tree, 0);
         } else {
-            const written = arrow(this.frame, inside, plan, captures);
+            const written = arrow(this.frame, inside, plan, captures, end);
             made = this.frame.link.tree.expressions.add(new Arrow(written.routine, false, written.form.waits));
         }
-        const value = releasing ? this.frame.keep(made, source.name(operation.result)) : made;
-        if (releasing) setRelease(this.frame, inside, captures, source.slot(operation.result).type, value);
+        const value = end !== null ? this.frame.keep(made, source.name(operation.result)) : made;
+        if (end !== null) end.attach(this.frame, value);
         give(this.frame, source, this.homes, operation.result, new Stored(value, null));
     }
 
@@ -337,21 +347,60 @@ class Writer {
 
     private part(this: mut<Writer>, id: OperationId, way: EdgeWay, block: Block): Part {
         this.frame.enter();
-        this.scopes.routes.flags.on(this.frame, id, way);
+        this.scopes.branch(this.frame, id, way);
         this.block(block);
         return ended(this.frame);
     }
 
-    private choose(this: mut<Writer>, id: OperationId, choose: Choose): void {
-        const test = operand(this.frame, this.source, choose.test);
-        const yes = this.part(id, wayYes, choose.yes);
-        const no = this.part(id, wayNo, choose.no);
+    private choose(this: mut<Writer>, first: OperationId, branch: Choose): void {
+        let open = createList<Alternative>();
+        let id = first;
+        let choose = branch;
+        let covered: uint32 = 0;
+        while (true) {
+            this.growth.choose(this.frame, id);
+            const test = operand(this.frame, this.source, choose.test);
+            let yes = this.part(id, wayYes, choose.yes);
+            const next = alternative(this.source.code, choose.no);
+            if (next === choose.no.count) {
+                let last = this.part(id, wayNo, choose.no);
+                this.join(choose, test, yes, last, 0);
+                break;
+            }
+            const cases: uint32 = rowCount(open) < covered ? 0 : this.source.caseCount(id);
+            if (cases !== 0) covered = rowCount(open) + cases;
+            appendRow(open, new Alternative(id, test, move(yes), this.frame.link.tree.current, cases));
+            this.frame.enter();
+            this.scopes.branch(this.frame, id, wayNo);
+            this.range(choose.no, 0, next);
+            id = this.source.code.body.operation(choose.no, next);
+            this.declarations.before(this.frame, this.source, id);
+            const row = this.source.code.body.row(id);
+            const along = row.operation;
+            if (!is<Choose>(along)) throw new Error("Expected another alternative");
+            this.frame.link.from(this.source.program, row.origin);
+            this.take(id);
+            choose = along;
+        }
+        while (rowCount(open) !== 0) {
+            this.scopes.after(this.frame, id);
+            let previous = popRow(open);
+            id = previous.id;
+            const parent = this.source.code.body.row(id).operation;
+            if (!is<Choose>(parent)) throw new Error("Expected an enclosing choice");
+            this.frame.link.tree.from(previous.mark);
+            let no = ended(this.frame);
+            this.join(parent, previous.test, previous.yes, no, previous.cases);
+        }
+    }
+
+    private join(this: mut<Writer>, choose: Choose, test: ExpressionId, yes: mut<Part>, no: mut<Part>, cases: uint32): void {
         const count = yes.values.count();
         const other = no.values.count();
         if (count < other && this.completes(choose.yes) || other < count && this.completes(choose.no)) {
             throw new Error("Only one side of a branch has a value");
         }
-        merge(this.frame, test, move(yes), move(no));
+        merge(this.frame, test, yes, no, cases);
     }
 
     private completes(block: Block): boolean {
@@ -364,39 +413,50 @@ class Writer {
         return this.frame.leave();
     }
 
-    private loop(this: mut<Writer>, id: OperationId, loop: Loop): void {
-        this.loops.enter(loop.mark);
-        const outerIndex = this.index;
-        this.index = null;
-        let waitsForItem = false;
-        const first = this.source.code.request(id);
-        if (first !== null) {
-            const advance = this.source.code.body.row(first).operation;
-            if (!is<Advance>(advance)) throw new Error("Expected a loop request");
-            const item = advance.item;
-            if (is<Position>(item)) {
-                const binding = this.frame.link.tree.bindings.add(new Binding("index"));
-                const zero = integer(this.frame.link.tree, 0);
-                this.frame.statement(new Variable(binding, zero));
-                this.index = binding;
-            }
-            if (is<Produce>(item)) waitsForItem = item.waits;
-        }
+    private loopStep(this: mut<Writer>, loop: Loop, scalar: boolean): IdList<Statement> {
         // The step comes after any `continue`, and the body after any step.
         this.frame.enter();
-        this.closing.beforeStep(this.frame, loop.mark);
         const counter = this.index;
-        if (counter !== null) {
+        if (!scalar && counter !== null && loop.step.count !== 0) {
             const index = reference(this.frame.link.tree, counter);
             const one = integer(this.frame.link.tree, 1);
             const next = binary(this.frame.link.tree, operatorAdd, index, one);
             assign(this.frame, index, next);
         }
         this.block(loop.step);
-        const step = this.frame.leave();
+        return this.frame.leave();
+    }
+
+    private loop(this: mut<Writer>, id: OperationId, loop: Loop): void {
+        this.loops.enter(loop.mark);
+        const outerIndex = this.index;
+        this.index = null;
+        let waitsForItem = false;
+        let scalar = false;
+        const first = this.source.code.request(id);
+        if (first !== null) {
+            const advance = this.source.code.body.row(first).operation;
+            if (!is<Advance>(advance)) throw new Error("Expected a loop request");
+            const item = advance.item;
+            scalar = is<Scalar>(item);
+            if (is<Position>(item) || scalar) {
+                const binding = this.frame.link.tree.bindings.add(new Binding("index"));
+                if (scalar || loop.step.count !== 0) {
+                    const zero = integer(this.frame.link.tree, 0);
+                    this.frame.statement(new Variable(binding, zero));
+                }
+                // A let in the header is a separate binding for each iteration.
+                if (!scalar && loop.step.count === 0) this.frame.settle(binding);
+                this.index = binding;
+            }
+            if (is<Produce>(item)) waitsForItem = item.waits;
+        }
+        const index = !scalar && loop.step.count === 0 ? this.index : null;
+        const header = first === null ? this.source.header(id) : null;
+        const step = this.loopStep(loop, scalar);
         const value = stepValue(this.frame.link.tree, step);
         // A step that is only the test: `do … while`.
-        const late = step.count() === 1 ? headTest(this.frame.link.tree, step) : null;
+        const late = header !== null && is<LoopStep>(header.phase) && step.count() === 1 ? headTest(this.frame.link.tree, step) : null;
         const separate = value === null && late === null && step.count() !== 0;
         const inner: Id<Label> | null = separate ? this.loops.separate(this.frame.link.tree, loop.mark) : null;
         const outer = this.iteration;
@@ -407,10 +467,15 @@ class Writer {
         const iteration = this.iteration;
         this.iteration = outer;
         this.index = outerIndex;
-        const test = iteration === null && late === null ? headTest(this.frame.link.tree, whole) : null;
+        const leading = first !== null || (header !== null && is<LoopBody>(header.phase));
+        const test = iteration === null && leading ? headTest(this.frame.link.tree, whole) : null;
         const body = test === null ? move(whole) : afterTest(whole);
         this.loops.leave();
         const label = this.loops.label(loop.mark);
+        const mark = this.frame.link.tree.current;
+        if (first !== null && (iteration !== null || test !== null)) {
+            this.frame.link.from(this.source.program, this.source.code.body.row(first).origin);
+        }
         if (iteration !== null) {
             const block = this.frame.link.tree.block(body);
             this.frame.statement(new ForOf(label, iteration.binding, iteration.value, block, waitsForItem));
@@ -419,12 +484,12 @@ class Writer {
         } else if (inner === null) {
             const stepValueHere = test !== null && value !== null && unitCounter(this.source, this.homes, loop)
                 ? countedStep(this.frame.link.tree, test, value) : value;
-            repeat(this.frame, label, test, stepValueHere, body);
+            repeat(this.frame, label, test, stepValueHere, body, index);
         } else {
             const both = separated(this.frame.link.tree, inner, body, step);
-            repeat(this.frame, label, test, null, both);
+            repeat(this.frame, label, test, null, both, null);
         }
-        this.closing.afterLoop(this.frame, loop.mark);
+        this.frame.link.tree.from(mark);
     }
 
     private protect(this: mut<Writer>, id: OperationId, protect: Protect): void {
@@ -440,10 +505,10 @@ class Writer {
             binding = error;
             if (!this.homes.written(handler.error)) this.frame.settle(error);
             this.frame.enter();
-            this.closing.pass(this.frame, id, error);
+            this.scopes.routes.pass(this.frame, error);
             const value = reference(this.frame.link.tree, error);
             if (this.source.form.waits && this.homes.read(handler.error)) {
-                const converted = this.frame.link.invoke1(runtimeErrorFrom, value);
+                const converted = this.frame.link.nativeError(value);
                 const result = this.frame.keep(converted, "failure");
                 hold(this.frame, this.source, handler.error, result);
             } else hold(this.frame, this.source, handler.error, value);
@@ -483,13 +548,11 @@ class Writer {
             if (!end) this.frame.statement(new Return(null));
             return;
         }
-        const direct = this.homes.returned(result) && !this.source.nested(result);
+        const direct = this.homes.returned(result) || this.source.nested(result);
         const out = this.out;
-        let key: ExpressionId | null = null;
-        if (direct && out !== null) key = this.frame.pop();
-        let value = direct ? this.frame.pop() : slotValue(this.frame, this.source, result);
-        if (!direct && out !== null) key = this.source.nested(result) ? this.frame.next() : this.frame.storage.key(result);
-        if (out !== null && key !== null) {
+        let value = direct ? this.frame.next() : this.frame.storage.home(result);
+        if (out !== null) {
+            const key = direct ? this.frame.next() : this.frame.storage.key(result);
             // The base is computed before the key.
             value = this.frame.keep(value, null);
             const array = reference(this.frame.link.tree, out);
@@ -497,13 +560,20 @@ class Writer {
             const target = this.frame.link.tree.expressions.add(new Element(array, zero));
             assign(this.frame, target, key);
         }
+        // Normal completion of a native constructor already delivers this.
+        const receiver = this.source.form.receiver;
+        if (receiver !== null && receiver.same(result) && this.source.layout.classes.maker(this.source.slot(receiver).type) !== null) {
+            const root = this.source.code.body.root;
+            if (this.source.code.body.operation(root, root.count - 1).same(id)) return;
+        }
         this.frame.statement(new Return(value));
     }
 }
 
-function arrow(frame: mut<Frame>, inside: Source, plan: Plan, captures: List<Captured>): Written {
+function arrow(frame: mut<Frame>, inside: Source, plan: Plan, captures: List<Captured>, end: CaptureEnd | null): Written {
     let own = new Frame(frame.link, inside.code.body.slotCount());
     install(own, captures);
+    if (end !== null) end.enter(own);
     const written = writeBody(own, inside, plan);
     const height = own.tallest;
     frame.contain(height);
@@ -512,6 +582,8 @@ function arrow(frame: mut<Frame>, inside: Source, plan: Plan, captures: List<Cap
 
 // The function of the output for a body.
 export function writeBody(frame: mut<Frame>, source: Source, plan: Plan): Written {
+    const step = stepFactory(frame.link, source);
+    if (step !== null) return step;
     let writer = new Writer(frame, source, plan);
     const inputs = writer.parameters();
     const end = writer.start();

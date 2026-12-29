@@ -12,10 +12,11 @@ import { FloatLiteral, IntegerLiteral, type Keyword, PatternLiteral, TextLiteral
 import { operatorNegate } from "../tree/operator.js";
 import { accessStrength, assignmentStrength, coalesceStrength, sequenceStrength, unaryStrength,
     primaryStrength } from "../tree/precedence.js";
+import type { ClassItem } from "../tree/module.js";
 import type { Routine } from "../tree/routine.js";
 import type { Run } from "../tree/run.js";
 import { Break, Caught, Constant, Continue, DoWhile, Evaluate, type Finalized, ForOf, Group, If, Protect, Raise, Repeat,
-    Return, Tail, Variable, type Statement } from "../tree/statement.js";
+    Return, Switch, Tail, Variable, type Statement } from "../tree/statement.js";
 import type { Tree } from "../tree/tree.js";
 import { Names } from "./names.js";
 import { floatText, wideText } from "./numbers.js";
@@ -37,7 +38,7 @@ export class Code {
     constructor(tree: Tree) {
         this.tree = tree;
         this.names = new Names(tree.bindings.count());
-        this.out = new Writer();
+        this.out = new Writer(tree.home);
         this.spine = new IdList<Expression>();
         this.wrapped = new Uint32Vector(0xffff_ffff);
         this.repeats = new Repeats();
@@ -101,7 +102,7 @@ export class Code {
             if (wrap) this.out.text("(");
             const next = this.first(row);
             if (next === null) {
-                this.called(mark);
+                if (is<Reference>(row) || is<Intrinsic>(row)) this.called(mark);
                 this.leaf(current);
                 if (wrap) this.out.text(")");
                 break;
@@ -138,15 +139,24 @@ export class Code {
             this.list(row.inputs);
             return this.out.text(")");
         }
-        if (is<Choice>(row)) {
-            this.out.text(" ? ");
-            this.expression(row.yes, assignmentStrength);
-            this.out.text(" : ");
-            return this.expression(row.no, assignmentStrength);
-        }
+        if (is<Choice>(row)) return this.alternatives(row);
         if (is<Assign>(row)) {
             this.out.text(" = ");
             this.expression(row.value, assignmentStrength);
+        }
+    }
+
+    // The first test has already been printed by the left operand loop.
+    private alternatives(this: mut<Code>, first: Choice): void {
+        let row = first;
+        while (true) {
+            this.out.text(" ? ");
+            this.expression(row.yes, assignmentStrength);
+            this.out.text(" : ");
+            const next = this.tree.expressions.at(row.no);
+            if (!is<Choice>(next)) return this.expression(row.no, assignmentStrength);
+            this.expression(next.test, coalesceStrength);
+            row = next;
         }
     }
 
@@ -246,10 +256,16 @@ export class Code {
     }
 
     private object(this: mut<Code>, row: ObjectBuild): void {
-        if (row.fields.count === 0) return this.out.text("{}");
+        const prototype = row.prototypeOf;
+        if (row.fields.count === 0 && prototype === null) return this.out.text("{}");
         this.out.text("{ ");
+        if (prototype !== null) {
+            this.out.text("__proto__: Object.getPrototypeOf(");
+            this.expression(prototype, assignmentStrength);
+            this.out.text(")");
+        }
         for (let position: uint32 = 0; position < row.fields.count; position += 1) {
-            if (position !== 0) this.out.text(", ");
+            if (position !== 0 || prototype !== null) this.out.text(", ");
             const field = this.tree.fields.at(this.tree.fields.item(row.fields, position));
             this.key(field.name);
             this.out.text(": ");
@@ -276,6 +292,35 @@ export class Code {
             this.name(binding);
         }
         this.out.text(")");
+    }
+
+    classItem(this: mut<Code>, item: ClassItem): void {
+        this.note(item.maker.binding, true);
+        this.out.text("class ");
+        this.name(item.maker.binding);
+        this.out.text(" ");
+        this.out.open();
+        for (let i: uint32 = 0; i < item.fields.count; i += 1) {
+            this.out.line();
+            const name = this.tree.properties.at(this.tree.properties.item(item.fields, i));
+            this.key(name);
+            this.out.text(";");
+        }
+        this.out.line();
+        this.out.text("constructor");
+        this.routine(item.maker.routine);
+        for (let i: uint32 = 0; i < item.methods.count; i += 1) {
+            const method = this.tree.methods.at(this.tree.methods.item(item.methods, i));
+            this.out.line();
+            this.note(method.body.binding, true);
+            if (method.body.form.waits) this.out.text("async ");
+            if (method.body.form.star) this.out.text("*");
+            const name = method.name;
+            if (name === null) this.out.text("[Symbol.iterator]");
+            else this.key(name);
+            this.routine(method.body.routine);
+        }
+        this.out.close();
     }
 
     routine(this: mut<Code>, routine: Routine): void {
@@ -325,19 +370,23 @@ export class Code {
     block(this: mut<Code>, block: Block): void {
         if (block.count === 0) return this.out.text("{}");
         const mark = this.names.enter();
+        this.open(block, block.count);
+        this.out.close();
+        this.names.leave(mark);
+    }
+
+    private open(this: mut<Code>, block: Block, end: uint32): void {
         for (let position: uint32 = 0; position < block.count; position += 1) {
             const row = this.tree.statement(block, position);
             if (is<Constant>(row)) this.declare(row.binding);
             else if (is<Variable>(row)) this.declare(row.binding);
         }
         this.out.open();
-        for (let position: uint32 = 0; position < block.count; position += 1) {
+        for (let position: uint32 = 0; position < end; position += 1) {
             this.out.line();
             const id = this.tree.identity(block, position);
             this.statement(id);
         }
-        this.out.close();
-        this.names.leave(mark);
     }
 
     private statement(this: mut<Code>, id: Id<Statement>): void {
@@ -347,6 +396,7 @@ export class Code {
         if (is<Constant>(row)) return this.constant(row.binding, row.value);
         if (is<Variable>(row)) return this.variable(row);
         if (is<If>(row)) return this.branch(row);
+        if (is<Switch>(row)) return this.cases(row);
         if (is<Return>(row)) return this.simple("return", row.value);
         if (is<Raise>(row)) return this.simple("throw", row.value);
         if (is<ForOf>(row)) return this.forOf(row);
@@ -385,6 +435,7 @@ export class Code {
         this.out.line();
         if (!again) return;
         const text = this.out.recorded();
+        if (text === null) return;
         this.repeats.keep(id, new Kept(text, this.out.row - before, 1, row.rest));
     }
 
@@ -436,8 +487,38 @@ export class Code {
         this.out.text(": ");
     }
 
-    // An else that holds only another if continues the chain.
+    // A prepared test needs a block inside its else. All these scopes end together.
+    private cases(this: mut<Code>, row: Switch): void {
+        this.out.text("switch (");
+        this.expression(row.value, sequenceStrength);
+        this.out.text(") ");
+        this.out.open();
+        let id = row.first;
+        while (true) {
+            const arm = this.tree.cases.at(id);
+            this.out.line();
+            this.out.text("case ");
+            this.expression(arm.key, sequenceStrength);
+            this.out.text(": ");
+            this.block(arm.body);
+            const last = arm.body.count === 0 ? null : this.tree.statement(arm.body, arm.body.count - 1);
+            if (last === null || !is<Return | Raise | Continue>(last)) this.out.text(" break;");
+            const next = arm.next;
+            if (next === null) break;
+            id = next;
+        }
+        const otherwise = row.otherwise;
+        if (otherwise !== null) {
+            this.out.line();
+            this.out.text("default: ");
+            this.block(otherwise);
+        }
+        this.out.close();
+    }
+
     private branch(this: mut<Code>, first: If): void {
+        const mark = this.names.enter();
+        let opened: uint32 = 0;
         let row = first;
         while (true) {
             this.out.text("if (");
@@ -445,12 +526,27 @@ export class Code {
             this.out.text(") ");
             this.block(row.yes);
             const no = row.no;
-            if (no === null) return;
+            if (no === null) break;
             this.out.text(" else ");
-            const only = no.count === 1 ? this.tree.statement(no, 0) : null;
-            if (only === null || !is<If>(only)) return this.block(no);
-            row = only;
+            const last = no.count === 0 ? null : this.tree.statement(no, no.count - 1);
+            if (last === null || !is<If>(last)) {
+                this.block(no);
+                break;
+            }
+            if (no.count > 1) {
+                this.open(no, no.count - 1);
+                this.out.line();
+                opened += 1;
+            }
+            const next = this.tree.identity(no, no.count - 1);
+            this.fromStatement(next);
+            row = last;
         }
+        while (opened !== 0) {
+            this.out.close();
+            opened -= 1;
+        }
+        this.names.leave(mark);
     }
 
     private forOf(this: mut<Code>, row: ForOf): void {
@@ -470,6 +566,21 @@ export class Code {
         this.marked(row.label);
         const test = row.test;
         const step = row.step;
+        const index = row.index;
+        if (index !== null) {
+            const mark = this.names.enter();
+            this.declare(index);
+            this.out.text("for (let ");
+            this.name(index);
+            this.out.text(" = 0; ");
+            if (test !== null) this.expression(test, sequenceStrength);
+            this.out.text("; ");
+            this.name(index);
+            this.out.text("++) ");
+            this.block(row.body);
+            this.names.leave(mark);
+            return;
+        }
         if (step === null) {
             this.out.text("while (");
             if (test === null) this.out.text("true");

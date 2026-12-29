@@ -3,9 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { compile, exercise, text } from "../support/project.mjs";
 
-function fixture(root, names, worker) {
+function fixture(root, names, worker, expose = false) {
     const source = readFileSync(new URL("./" + root, import.meta.url), "utf8");
-    const output = compile({[root]: source}, {root, names, worker});
+    const output = compile({[root]: source}, {root, names: expose ? [...names, "given"] : names, worker});
     // The output does not look at types while it runs.
     for (const file of [...output.modules, ...output.runtime.map(name => "runtime/" + name)]) {
         assert.doesNotMatch(text(output, file), /\b(?:Proxy|Reflect|checkSource|TypeRef|originParameter)\b/);
@@ -29,8 +29,8 @@ test("cost controls cover ordinary and guarded operations", () => {
     const output = fixture("loops.ts",
         ["scalar","guarded","indexed","location","specialized","dispatch","closure","cleanup"], false);
     // The programs contain the checks.
-    assert.match(text(output, output.modules[0]), /\bthrow bounds\(/);
-    assert.match(text(output, output.modules[0]), /\bthrow overflow\(/);
+    assert.match(text(output, output.modules[0]), /\bbounds\(/);
+    assert.match(text(output, output.modules[0]), /\boverflow\(/);
     exercise(output, `
         const row = [1,2,3,4,5,6,7,8];
         assert.equal(api.scalar(9), 36);
@@ -47,8 +47,8 @@ test("cost controls cover ordinary and guarded operations", () => {
 
 for (const worker of [false, true]) {
     test("cost controls cover retain and weak upgrade with worker=" + worker, () => {
-        const output = fixture("shared.ts", ["retain","upgrade"], worker);
-        // Only a worker pays for shared memory.
+        const output = fixture("shared.ts", ["retain","upgrade"], worker, true);
+        // The selected given entry exposes the same closed type to another thread.
         assert.deepEqual(output.runtime, worker ? ["atomic.mjs", "shared-worker.mjs"] : ["shared.mjs"]);
         exercise(output, `
             assert.equal(api.retain(100), 100);
@@ -56,6 +56,13 @@ for (const worker of [false, true]) {
         `);
     });
 }
+
+test("a worker keeps private counters and locks local without a selected crossing", () => {
+    const counts = fixture("shared.ts", ["retain","upgrade"], true);
+    const locks = fixture("worker.ts", ["atomic","locked"], true);
+    assert.deepEqual(counts.runtime, ["shared.mjs"]);
+    assert.deepEqual(locks.runtime, ["fault.mjs", "mutex.mjs"]);
+});
 
 test("the loops over maps do what the controls do", () => {
     const output = fixture("maps.ts", ["counted","walked","thinned","collected"], false);
@@ -66,7 +73,7 @@ test("the loops over maps do what the controls do", () => {
 });
 
 test("cost controls use real atomic storage and the worker mutex", () => {
-    const output = fixture("worker.ts", ["atomic","locked"], true);
+    const output = fixture("worker.ts", ["atomic","locked"], true, true);
     assert.deepEqual(output.runtime, ["atomic.mjs", "fault.mjs", "mutex-worker.mjs"]);
     exercise(output, `
         assert.equal(api.atomic(100), 100);
@@ -76,7 +83,7 @@ test("cost controls use real atomic storage and the worker mutex", () => {
 
 test("literal names stay ordinary data, including a field named __proto__", () => {
     const output = compile({"main.ts":`
-        class Row implements ImplicitlyCopyable {
+        class Row implements Copy {
             __proto__: int32;
             code: int32;
             constructor(n:int32) { this.__proto__ = n; this.code = n; }
@@ -103,7 +110,7 @@ test("literal names stay ordinary data, including a field named __proto__", () =
 });
 
 const escaping = field => `
-        class Tag implements ImplicitlyCopyable {
+        class Tag implements Copy {
             ${field}: uint32;
             constructor(code: uint32) { this.code = code; }
             matches(other: Tag): boolean { return this.code === other.code; }

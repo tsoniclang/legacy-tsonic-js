@@ -1,8 +1,9 @@
+import { MachineTarget, ReplaceValue, type MachineOp, ListAction, Len, SliceAction, PartToChange } from "@core/operations/machine";
 import { Id } from "@base/identity/id";
 import { type Uint32Vector, zeros } from "@base/identity/uint32-vector";
 import type { Body } from "@core/bodies/body";
 import { ClosureBuild } from "@core/operations/build";
-import { BuiltInTarget, Call } from "@core/operations/call";
+import { Call } from "@core/operations/call";
 import { resultOf } from "@core/bodies/inputs";
 import { useTake, type Verified } from "@core/bodies/verified";
 import { inputSlot } from "../model/input.js";
@@ -18,14 +19,30 @@ export function temporary(rows: Body, id: SlotId): boolean {
     return is<SlotUse>(role) && role.same(temporarySlot);
 }
 
-// The loan of the place whose whole value the call replaces, or null. The call writes the place itself and takes no loan.
-export function replacedBy(rows: Body, operation: Operation): SlotId | null {
+export function changesElements(operation: MachineOp): boolean {
+    if (is<ListAction>(operation)) return !is<Len>(operation.action);
+    return is<SliceAction>(operation) && is<PartToChange>(operation.action);
+}
+
+// A built-in uses its mutable receiver here. It never passes the
+// receiver address to a Tsonic callee. Keep the place, including its key.
+function receiver(rows: Body, operation: Operation): SlotId | null {
     if (!is<Call>(operation)) return null;
     const target = operation.target;
-    if (!is<BuiltInTarget>(target) || !target.operation.replaces()) return null;
+    if (is<MachineTarget>(target)) {
+        if (!is<ReplaceValue>(target.operation) && !changesElements(target.operation)) return null;
+    } else return null;
     const loan = rows.taken(rows.at(operation.inputs, 0));
     if (!is<Id<Slot>>(loan)) throw new Error("Expected a loan");
     return loan;
+}
+
+// Only a whole-place replacement writes the root binding itself.
+export function replacedBy(rows: Body, operation: Operation): SlotId | null {
+    if (!is<Call>(operation)) return null;
+    const target = operation.target;
+    if (!is<MachineTarget>(target) || !is<ReplaceValue>(target.operation)) return null;
+    return receiver(rows, operation);
 }
 
 // The loans of a body that no operation takes. Such a loan only names the place that was borrowed.
@@ -42,12 +59,12 @@ export class PlaceLoans {
         for (let id = code.nextReached(0); id !== null; id = code.nextReached(id.position + 1)) {
             const operation = rows.row(id).operation;
             const inputs = code.uses(id);
-            const replaced = replacedBy(rows, operation);
+            const local = receiver(rows, operation);
             for (let input: uint32 = 0; input < inputs.count; input += 1) {
                 const read = code.use(code.at(inputs, input));
                 if (!read.action.same(useTake)) continue;
                 const slot = inputSlot(code, read);
-                if (slot !== null && (replaced === null || !replaced.same(slot))) taken.replace(slot.position, 1);
+                if (slot !== null && (local === null || !local.same(slot))) taken.replace(slot.position, 1);
             }
             const result = resultOf(operation);
             if (result !== null) add(writes, result);

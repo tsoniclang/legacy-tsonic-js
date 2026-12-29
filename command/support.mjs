@@ -3,7 +3,7 @@ export const support = {
     // Plain data with parts that are not copied, and a list of values for a field.
     data: false,
     // What the text of a declaration can use besides the types of the answer.
-    names: ["string", "float64", "boolean", "void", "never", "null", "owned", "Slice", "uint8", "[]", "Error", "Task", "Unknown"],
+    names: ["string", "float64", "boolean", "void", "never", "null", "owned", "Slice", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float16", "float32", "[]", "Error", "Task", "Unknown"],
 };
 
 export const allKinds = ["text", "number", "truth", "list", "function", "object"];
@@ -49,7 +49,7 @@ const anyField = "a field with a value of any type", anything = text => namesIn(
 // What a class needs. No object of plain data can be made without its required fields, which are the inputs of its constructor.
 function classNeeds(row, item, known, given) {
     if (!row.links.some(link => link.id === item.id && link.kind === "data")) return [];
-    if (!given.data && !item.text.endsWith(" implements ImplicitlyCopyable")) return ["plain data that is not copied"];
+    if (!given.data && !item.text.endsWith(" implements Copy")) return ["plain data that is not copied"];
     const maker = item.members.find(member => member.name === "constructor");
     if (!given.data && maker.inputs.some(input => anything(input.text))) return [anyField];
     return needsOf(maker, known);

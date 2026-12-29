@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compile, exercise, run, text } from "../support/project.mjs";
-import { examples } from "../support/run-text.mjs";
 import { foreign } from "../support/foreign.mjs";
 import { traced } from "../support/trace.mjs";
 
@@ -32,12 +31,12 @@ test("ordinary exits must not discard a live task", () => {
     ]) build(plain + source, { reject: /JS_ASYNC01/ });
 });
 
-test("a Promise alias does not make a nested task a JavaScript result", () => {
-    build(`async function inner(): Promise<int32> { return 7; }
-async function outer(): Task<Promise<int32>> { return inner(); }
+test("a nested task cannot be a JavaScript result", () => {
+    build(`async function inner(): Task<int32> { return 7; }
+async function outer(): Task<Task<int32>> { return inner(); }
 export async function run(): Task<int32> {
     const pair: Task<Task<int32>> = outer();
-    const item: Promise<int32> = await move(pair);
+    const item: Task<int32> = await move(pair);
     return await move(item);
 }`, { reject: /JS_ASYNC02/ });
 });
@@ -47,8 +46,13 @@ test("only a callable property of the emitted object participates in promise res
         plain + 'export async function run(): Task<Task<int32>> { return save(); }',
         plain + 'export async function* run(): AsyncSequence<Task<int32>> { yield save(); }',
         'class Box { then: () => int32; constructor() { this.then = () => 7; } } export async function run(): Task<Box> { return new Box(); }',
-        'interface View { then(): int32; } class Box implements View { then(): int32 { return 7; } } export async function run(): Task<View> { return new Box(); }',
     ]) build(source, { reject: /JS_ASYNC02/ });
+    // The interface dispatch slot is $m0. Promise resolution only sees properties named then.
+    const view = build(`interface View { then(): int32; }
+        class Box implements View { then(): int32 { return 7; } }
+        export async function run(): Task<View> { return new Box(); }
+        export async function use(): Task<int32> { const x = await run(); return x.then(); }`, { names: ["run", "use"] });
+    exercise(view, 'assert.equal((await api.run()).then, undefined); assert.equal(await api.use(), 7);');
     const output = build('class Plain { then(): int32 { return 7; } } async function make(): Task<Plain> { return new Plain(); } export async function run(): Task<int32> { const p = await make(); return p.then(); }');
     exercise(output, 'assert.equal(await api.run(), 7);');
 });
@@ -177,6 +181,7 @@ function reports(output, expected) {
 }
 
 test("a forwarded background task reports each failure exactly once", async () => {
+    const { examples } = await import("../support/run-text.mjs");
     const cases = await examples("concurrency/async/background");
     const programs = Object.entries(cases).filter(([name]) => name.startsWith("forward-"));
     assert.equal(programs.length, 6);
@@ -243,7 +248,7 @@ test("a required task field in a whole owner is lost at ordinary release", () =>
     for (const type of ["Item", "Box"]) {
         const { stderr } = build(plain + item + box + "export function run(): void {\n    const owner = new " + type + "();\n}", { reject: /JS_ASYNC01/ });
         assert.match(stderr, /make field 'job' nullable, move the task out and restore null before awaiting it/);
-        assert.match(stderr, /main.ts:8:/);
+        assert.match(stderr, /main.ts:9:1 JS_ASYNC01/);
         assert.match(stderr, /related .*main.ts:3:/);
     }
     const record = build(plain + "export function run(): void { const r: { job: Task<int32> } = { job: save() }; }", { reject: /JS_ASYNC01/ });
@@ -332,4 +337,47 @@ test("async work and both sequence protocols retain their own finalizers at the 
         assert.equal(await api.read(), 4);
         events(3);
     `);
+});
+
+test("a pending task is lost at the replacing return, including under another finalizer", () => {
+    for (const body of ["return save();", "try {} finally { return save(); }"]) {
+        const { stderr } = build(plain + `export function run(): Task<int32> {
+            try { return save(); } finally {
+                ${body}
+            }
+        }`, { reject: /JS_ASYNC01/ });
+        assert.match(stderr, /main.ts:4:\d+ JS_ASYNC01/);
+    }
+    const kept = build(plain + `export function run(): Task<int32> {
+        try { return save(); } finally { try { throw new Error("local"); } catch (e) {} }
+    }`);
+    exercise(kept, "assert.equal(await api.run(), 3);");
+    const lost = build(plain + `export function run(): Task<int32> {
+        try { return save(); } finally { throw new Error("escape"); }
+    }`);
+    exercise(lost, 'assert.throws(() => api.run(), { message: "escape" });');
+});
+
+test("a nested provider promise is refused at the call without a later await", () => {
+    for (const [type, body] of [["void", "outer();"], ["Task<Task<int32>>", "return outer();"]]) {
+        const { stderr } = foreign(`import { outer } from "./foreign.js";
+            export function run(): ${type} {
+                ${body}
+            }`, ["run"], [{ declaration: "outer(): Task<Task<int32>>", rules: { fails: true } }],
+            { native: "export function outer() { return Promise.resolve(Promise.resolve(3)); }", reject: /JS_ASYNC02/ });
+        assert.match(stderr, /main.ts:3:\d+ JS_ASYNC02/);
+    }
+});
+
+test("only an async return reaching the caller can unwrap its result", () => {
+    for (const body of ['throw new Error("stop");', 'try { return save(); } finally { throw new Error("stop"); }']) {
+        const output = build(plain + `export async function run(): Task<Task<int32>> { ${body} }`);
+        exercise(output, 'await assert.rejects(api.run(), { message: "stop" });');
+    }
+    const { stderr } = build(plain + `export async function run(): Task<Task<int32>> {
+        try {
+            return save();
+        } finally {}
+    }`, { reject: /JS_ASYNC02/ });
+    assert.match(stderr, /main.ts:4:\d+ JS_ASYNC02/);
 });

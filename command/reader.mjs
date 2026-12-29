@@ -1,9 +1,9 @@
-import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { packageOf } from "../libraries/package.mjs";
+import { executable, lookedUp, packageOf, present, query } from "../libraries/package.mjs";
 import { answerSteps, linkSteps } from "./steps.mjs";
 import { support, supported } from "./support.mjs";
 
@@ -73,13 +73,20 @@ function statements(ts, file) {
 }
 
 // Follow only dependencies that supply exports. Resolve packages with Node's import conditions.
-function modules(ts, path) {
+function modules(ts, path, inputs) {
     const files = new Map();
     function read(url) {
+        if (url?.protocol === "node:") {
+            if (!files.has(url.href)) files.set(url.href, builtin(url.href, dirname(path)));
+            return files.get(url.href);
+        }
         if (!url || url.protocol !== "file:") return null;
         let file, key, text;
         try {
-            file = realpathSync(fileURLToPath(url));
+            const requested = fileURLToPath(url);
+            file = realpathSync(requested);
+            // Two spellings can name the same module. Either path can be inside the output.
+            inputs.add(requested);
             key = pathToFileURL(file).href + url.search + url.hash;
             if (files.has(key)) return files.get(key);
             text = readFileSync(file, "utf8");
@@ -136,8 +143,17 @@ function resolveExport(root, name) {
     return found;
 }
 
+function sourceModule(path, inputs) {
+    return modules(load("typescript"), path, inputs);
+}
+
 export function exported(path) {
-    const root = modules(load("typescript"), path);
+    const inputs = new Set();
+    const names = exportedNames(sourceModule(path, inputs));
+    return { names, files: [...inputs] };
+}
+
+function exportedNames(root) {
     const names = new Set(), visited = new Set([root]);
     for (const module of visited) {
         if (!module) return [];
@@ -157,12 +173,6 @@ export function exported(path) {
 
 const urlOf = path => encodeURI(path.replaceAll("\\", "/")).replaceAll("?", "%3F").replaceAll("#", "%23");
 
-// The first folder upwards that is there. The output is not, before the first build.
-function present(folder) {
-    while (!existsSync(folder)) folder = dirname(folder);
-    return folder;
-}
-
 // The import of a path from a module in `folder`. Nothing has to be there yet, and links are not followed.
 export function planned(folder, path) {
     const url = urlOf(relative(folder, path));
@@ -175,27 +185,25 @@ export function pathTo(folder, path) {
     return planned(join(realpathSync(there), relative(there, folder)), realpathSync(path));
 }
 
-const lookup = `import { readFileSync } from "node:fs";
-const found = name => { try { return import.meta.resolve(name); } catch { return null; } };
-process.stdout.write(JSON.stringify(JSON.parse(readFileSync(0, "utf8")).map(found)));`;
-
-// The URL that Node finds for each name in a module of `folder`, or null. "import.meta.resolve" asks from its own module, and
-// a text that Node evaluates is a module of the current folder. The new process has none of the conditions and hooks that this
-// one was started with. No code of a package runs.
-function lookedUp(names, folder) {
-    const env = { ...process.env };
-    delete env.NODE_OPTIONS;
-    const { error, status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "--eval", lookup],
-        { cwd: present(folder), env, input: JSON.stringify(names), encoding: "utf8", maxBuffer: 2 ** 26 });
-    if (error !== undefined) throw error;
-    if (status !== 0) throw new Error("Node could not look up the native files.\n" + stderr);
-    return JSON.parse(stdout);
+// Only the built-in namespace can be inspected in this process. Never
+// import a path supplied by a package, and never invoke a class getter.
+const hostExports = `import { readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
+const url = JSON.parse(readFileSync(0, "utf8"));
+const entries = [];
+if (url.startsWith("node:") && isBuiltin(url)) {
+    const host = await import(url);
+    for (const [name, value] of Object.entries(host)) {
+        const fields = typeof value === "function" ? Object.getOwnPropertyDescriptors(value) : {};
+        const methods = Object.keys(fields).filter(key => typeof fields[key].value === "function");
+        entries.push([name, { methods }]);
+    }
 }
+process.stdout.write(JSON.stringify(entries));`;
 
-function isFile(url, path) {
-    if (!url?.startsWith("file:")) return false;
-    const found = fileURLToPath(url);
-    return existsSync(found) && realpathSync(found) === path;
+function builtin(url, folder) {
+    const direct = new Map(query(hostExports, url, folder));
+    return direct.size === 0 ? null : { direct, stars: [], namespace: { methods: [] } };
 }
 
 // How a module in `folder` imports the native files of libraries: by the name of the package, because npm can put the library
@@ -208,36 +216,139 @@ export function named(folder, paths) {
         return owner === null ? null : urlOf(join(owner.name, relative(owner.folder, file)));
     });
     const found = lookedUp(names.map(name => name ?? ""), folder);
-    return files.map((file, position) => isFile(found[position], file) ? names[position] : pathTo(folder, file));
+    return files.map((file, position) => executable(found[position]) === file ? names[position] : pathTo(folder, file));
+}
+
+// The installed command and its first build use one description and one resolution of emitted imports.
+export function readLibraries(folder, requests, members, inputs) {
+    const { findAll } = load("../libraries/find.mjs");
+    const found = findAll(requests, inputs);
+    const uses = requests.map(({ names }, position) => ({ library: found[position], names })).filter(row => row.library.found);
+    const modules = uses.length === 0 ? [] : supported(load("../libraries/describe.mjs").describe(folder, uses, members, inputs), support);
+    // Reject a requested, unsupported export at the import itself. A bad
+    // sibling in the same package cannot hide a usable name.
+    const answers = found.map((library, index) => {
+        if (!library.found) return library;
+        const home = modules.find(row => row.libraries.includes(library));
+        const absent = home.omitted.find(item => item.owner === null && requests[index].names.includes(item.name));
+        return absent ? { found: false, reason: absent.reason } : library;
+    });
+    return { modules, found: answers };
+}
+
+export function libraryLinks(folder, requests, sites, modules, inputs = new Set()) {
+    if (modules.length === 0) return [];
+    const { loadsFrom } = load("../libraries/find.mjs"), { contentOf } = load("../libraries/homes.mjs");
+    const selected = new Set(sites.map(site => site.id)), imports = [], files = new Set();
+    for (const row of modules) for (const link of row.links) {
+        if (!selected.has(link.id) || !link.access) continue;
+        if (link.access.source) files.add(link.access.source);
+        else imports.push(link.access.module);
+    }
+    const installed = loadsFrom(folder, imports), sources = new Map();
+    const loads = access => {
+        if (!access.source) return installed(access);
+        const { source, types, files } = access;
+        try {
+            if (files.size !== 1 || !files.has(realpathSync(source)) || realpathSync(source.slice(0, -3) + ".d.ts") !== types) return false;
+            if (access.how !== "named") return true;
+            if (!sources.has(source)) sources.set(source, sourceModule(source, inputs));
+            return !!resolveExport(sources.get(source), access.name);
+        } catch { return false; }
+    };
+    const dependencies = [...new Set(requests.filter(row => row.instance !== "project" && files.has(row.source)).map(row => row.source))];
+    const locations = new Map();
+    const path = file => {
+        if (!locations.size && dependencies.length) {
+            const names = named(folder, dependencies);
+            dependencies.forEach((source, i) => locations.set(source, names[i]));
+        }
+        return locations.get(file) ?? pathTo(folder, file);
+    };
+    return linkSteps(sites, modules, { loads, path, contentOf });
+}
+
+// Only the installed compiler can supply the operations of its own source package.
+export function hostFingerprint(source) {
+    return createHash("sha256").update(source).digest("hex");
+}
+
+export function* hostSteps(row, from) {
+    const { id, name, declaringClass, constructs, method, plain } = row;
+    if (method && !plain) {
+        yield ["function", id, "native", "", "object", name];
+        return;
+    }
+    yield ["function", id, constructs ? "native new" : "native", from, "named", declaringClass ?? name];
+    if (declaringClass !== null && !constructs) yield ["static", name];
+}
+
+function compilerAssignments(folder, inputs) {
+    const file = join(folder, "package.json");
+    if (!existsSync(file)) return null;
+    inputs.add(file);
+    const pkg = JSON.parse(readFileSync(file, "utf8"));
+    if (pkg.name !== "tsonic-js" || pkg.private !== true) return null;
+    const assigned = pkg.tsonicCompilerHosts;
+    if (assigned === null || typeof assigned !== "object") return null;
+    return assigned;
+}
+
+function verifiedHost(folder, module, host, inputs) {
+    const source = join(folder, "src", module);
+    inputs.add(source);
+    return existsSync(source) && hostFingerprint(readFileSync(source)) === host.fingerprint;
+}
+
+function* compilerLinks(folder, output, sites, inputs) {
+    if (!folder || !sites.some(site => site.instance === "project")) return;
+    const assigned = compilerAssignments(folder, inputs);
+    if (!assigned) return;
+    const record = fileURLToPath(new URL("dist/compiler/hosts.json", root));
+    inputs.add(record);
+    const hosts = new Map(JSON.parse(readFileSync(record, "utf8")));
+    const verified = new Map();
+    for (const { id, instance, module, name } of sites) {
+        const host = hosts.get(module);
+        if (instance !== "project" || !host || assigned[module] !== host.role) continue;
+        if (!verified.has(module)) verified.set(module, verifiedHost(folder, module, host, inputs));
+        if (!verified.get(module)) continue;
+        const row = host.operations.find(item => item.id === id && item.name === name);
+        if (!row) continue;
+        const file = fileURLToPath(new URL(host.role === "platform" ? "dist/compiler/platform.mjs" : "command/reader.mjs", root));
+        inputs.add(file);
+        yield* hostSteps(row, pathTo(output, file));
+    }
 }
 
 export class Reader {
+    #project;
     #uses = [];
+    #inputs = new Set();
     #members = [];
     #sites = [];
     #modules = [];
     #steps = [];
     #at = -1;
 
-    use(instance, folder, specifier) { this.#uses.push({ instance, folder, specifier, names: [] }); }
+    use(instance, folder, specifier, source = null) { this.#uses.push({ instance, folder, specifier, source, names: [] }); }
     name(name) { this.#uses.at(-1).names.push(name); }
     member(name) { this.#members.push(name); }
 
     read(folder) {
-        const { find } = load("../libraries/find.mjs");
-        const found = this.#uses.map(row => find(row.specifier, row.folder));
-        const uses = this.#uses.map(({ names }, position) => ({ library: found[position], names })).filter(row => row.library.found);
-        if (uses.length > 0) this.#modules = supported(load("../libraries/describe.mjs").describe(folder, uses, this.#members), support);
+        this.#project = folder;
+        const { modules, found } = readLibraries(folder, this.#uses, this.#members, this.#inputs);
+        this.#modules = modules;
         this.#start(answerSteps(this.#modules, found));
     }
 
     site(id, instance, module, name) { this.#sites.push({ id, instance, module, name }); }
 
     link(folder) {
-        if (this.#modules.length === 0) return this.#start([]);
-        const { reaches } = load("../libraries/find.mjs"), { contentOf } = load("../libraries/homes.mjs"), { isBuiltin } = load("node:module");
-        const loads = ({ module, types }) => isBuiltin(module) || reaches(module, folder, types);
-        this.#start(linkSteps(this.#sites, this.#modules, { loads, contentOf }));
+        this.#start(libraryLinks(folder, this.#uses, this.#sites, this.#modules, this.#inputs));
+        if (this.#steps.at(-1)?.[0] === "refuse") return;
+        this.#steps.push(...compilerLinks(this.#project, folder, this.#sites, this.#inputs));
+        for (const input of this.#inputs) this.#steps.push(["inputFile", input]);
     }
 
     #start(steps) {

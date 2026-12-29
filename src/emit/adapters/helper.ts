@@ -1,12 +1,11 @@
 import type { TypeId } from "@types/rows/type-rows";
 import type { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
-import { libraryShared, libraryWeak } from "@names/declarations/standard";
 import type { Program } from "@program/rows/program";
 import { Error, is, type mut, type uint32 } from "@platform/core";
 import type { Layout } from "../../layout/layout.js";
 import { runtimeUncopied } from "../../runtime/catalog.js";
-import { ArrayShape, ObjectShape, ResourceShape, UnionShape } from "../../layout/model/shape.js";
+import { ArrayShape, ObjectShape, UnionShape } from "../../layout/model/shape.js";
 import { Binding } from "../../tree/binding.js";
 import { type Expression, FieldValue, ObjectBuild } from "../../tree/expression.js";
 import { FunctionItem } from "../../tree/module.js";
@@ -17,17 +16,13 @@ import { writeConstant } from "../values/constant.js";
 import { type ExpressionId, integer, invoke, invoke1, member, nothing, reference } from "../frame/expression.js";
 import { writeLibrary, writeObject, writeRecord } from "./library.js";
 import type { Link } from "../frame/link.js";
-import { writeLoad, writeStore } from "./memory.js";
-import { retainer } from "../values/shared.js";
 import { writeView } from "./table.js";
 import { active } from "../values/union.js";
 import { writeRelease, writeStep } from "../releases/unwind.js";
 
 // Whether a copy can be the value itself.
 export function same(layout: Layout, type: TypeId): boolean {
-    if (layout.fixed.fixed(type)) return true;
-    const shape = layout.shapes.at(type);
-    return is<ResourceShape>(shape) && shape.library.same(libraryWeak);
+    return layout.fixed.fixed(type);
 }
 
 // The function that copies a value which is not its own copy.
@@ -37,8 +32,7 @@ function copier(link: mut<Link>, layout: Layout, type: TypeId): ExpressionId {
         const own = link.copy(type);
         return reference(link.tree, own);
     }
-    if (!is<ResourceShape>(shape) || !shape.library.same(libraryShared)) throw new Error("The type has no copy");
-    return retainer(link, layout, type);
+    throw new Error("The type has no copy");
 }
 
 // The function that copies a value of the type, or `null` if the copy can be the value itself.
@@ -46,7 +40,7 @@ export function copierOf(link: mut<Link>, layout: Layout, type: TypeId): Express
     return same(layout, type) ? nothing(link.tree) : copier(link, layout, type);
 }
 
-// An independent value, or one more owner of a `Shared`.
+// An independent value.
 export function copied(link: mut<Link>, layout: Layout, type: TypeId, value: ExpressionId): ExpressionId {
     if (same(layout, type)) return value;
     const shape = layout.shapes.at(type);
@@ -64,7 +58,7 @@ export function copied(link: mut<Link>, layout: Layout, type: TypeId, value: Exp
 }
 
 // A new object with the same fields. A loan in a field stays the same loan.
-function copyClass(link: mut<Link>, program: Program, layout: Layout, shape: ObjectShape, value: ExpressionId): ExpressionId {
+function copyClass(link: mut<Link>, program: Program, layout: Layout, type: TypeId, shape: ObjectShape, value: ExpressionId): ExpressionId {
     let fields = new IdList<FieldValue>();
     for (let position: uint32 = 0; position < shape.fields.count; position += 1) {
         const field = program.field(program.at(shape.fields, position));
@@ -74,7 +68,7 @@ function copyClass(link: mut<Link>, program: Program, layout: Layout, shape: Obj
         fields.append(link.tree.fields.add(new FieldValue(field.name, next)));
     }
     const run = link.tree.fields.run(fields);
-    return link.tree.expressions.add(new ObjectBuild(run));
+    return link.tree.expressions.add(new ObjectBuild(run, layout.classes.maker(type) === null ? null : value));
 }
 
 function taggedCopy(link: mut<Link>, layout: Layout, arm: TypeId, value: ExpressionId): ExpressionId {
@@ -85,7 +79,7 @@ function taggedCopy(link: mut<Link>, layout: Layout, arm: TypeId, value: Express
     const next = copied(link, layout, arm, old);
     fields.append(link.tree.fields.add(new FieldValue("value", next)));
     const run = link.tree.fields.run(fields);
-    return link.tree.expressions.add(new ObjectBuild(run));
+    return link.tree.expressions.add(new ObjectBuild(run, null));
 }
 
 // An arm whose value is its own copy needs no test, because the union never changes: a write replaces it.
@@ -114,7 +108,7 @@ function writeCopy(link: mut<Link>, program: Program, layout: Layout, type: Type
     const shape = layout.shapes.at(type);
     let statements = new IdList<Statement>();
     let result = value;
-    if (is<ObjectShape>(shape)) result = copyClass(link, program, layout, shape, value);
+    if (is<ObjectShape>(shape)) result = copyClass(link, program, layout, type, shape, value);
     else if (is<ArrayShape>(shape)) result = copied(link, layout, type, value);
     else if (is<UnionShape>(shape)) {
         for (let position: uint32 = 0; position < shape.count; position += 1) {
@@ -150,14 +144,10 @@ function writeNext(link: mut<Link>, program: Program, layout: Layout): boolean {
     if (received !== null) writeRecord(link, new Closed(program, layout), received, true);
     const view = link.nextView();
     if (view !== null) writeView(link, program, layout, view);
-    const load = link.nextLoad();
-    if (load !== null) writeLoad(link, program, layout, load);
-    const store = link.nextStore();
-    if (store !== null) writeStore(link, program, layout, store);
     const constant = link.nextValue();
     if (constant !== null) writeConstant(link, program, layout, constant);
     return copy !== null || release !== null || step !== null || external !== null || object !== null || given !== null || received !== null || view !== null
-        || load !== null || store !== null || constant !== null;
+        || constant !== null;
 }
 
 export function writeHelpers(link: mut<Link>, program: Program, layout: Layout): void {

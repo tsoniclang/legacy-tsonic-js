@@ -1,5 +1,6 @@
-import { type ImplicitlyCopyable, is, type mut, type uint32 } from "@platform/core";
-import { ConstantItem, Export, FunctionItem, Import, NamedDeprecation, Reexport, type ModuleItem } from "../tree/module.js";
+import type { List } from "@platform/list";
+import { move, type owned, is, type mut, type uint32 } from "@platform/core";
+import { ClassItem, ConstantItem, Export, FunctionItem, Import, NamedDeprecation, Reexport, type ModuleItem } from "../tree/module.js";
 import type { Tree } from "../tree/tree.js";
 import { Code } from "./code.js";
 import { deprecation, memberName, quote } from "./words.js";
@@ -25,19 +26,22 @@ function source(out: mut<Writer>, specifier: string): void {
 }
 
 // A module as text, and the field `mappings` of its source map.
-export class PrintedModule implements ImplicitlyCopyable {
+export class PrintedModule {
+    sources: List<string> | null;
     readonly text: string;
     readonly mappings: string;
 
-    constructor(text: string, mappings: string) {
+    constructor(text: string, mappings: string, sources: owned<List<string> | null>) {
+        this.sources = move(sources);
         this.text = text;
         this.mappings = mappings;
     }
 }
 
-function printItem(code: mut<Code>, item: ModuleItem): void {
+function printItem(code: mut<Code>, item: ModuleItem, first: boolean, last: boolean): void {
     code.out.mark(0, null);
     if (is<NamedDeprecation>(item)) return deprecation(code.out, item.name, item.message);
+    if (is<ClassItem>(item)) return code.classItem(item);
     if (is<FunctionItem>(item)) {
         code.note(item.binding, true);
         if (item.form.waits) code.out.text("async ");
@@ -47,9 +51,10 @@ function printItem(code: mut<Code>, item: ModuleItem): void {
     }
     if (is<ConstantItem>(item)) return code.constant(item.binding, item.value);
     if (is<Import>(item)) {
-        code.out.text("import { ");
+        code.out.text(first ? "import { " : ", ");
         renamed(code.out, item.name, code.names.of(item.binding));
-        return source(code.out, item.specifier);
+        if (last) source(code.out, item.specifier);
+        return;
     }
     if (is<Export>(item)) {
         code.out.text("export { ");
@@ -65,9 +70,15 @@ function printItem(code: mut<Code>, item: ModuleItem): void {
 }
 
 function declareItem(code: mut<Code>, item: ModuleItem): void {
-    if (is<FunctionItem>(item)) code.declare(item.binding);
+    if (is<ClassItem>(item)) code.declare(item.maker.binding);
+    else if (is<FunctionItem>(item)) code.declare(item.binding);
     else if (is<ConstantItem>(item)) code.declare(item.binding);
     else if (is<Import>(item)) code.declare(item.binding);
+}
+
+function beside(tree: Tree, at: uint32, specifier: string): boolean {
+    const other = tree.items.row(at);
+    return is<Import>(other) && other.specifier === specifier;
 }
 
 export function printModule(tree: Tree): PrintedModule {
@@ -76,11 +87,13 @@ export function printModule(tree: Tree): PrintedModule {
     for (let position: uint32 = 0; position < count; position += 1) declareItem(code, tree.items.row(position));
     for (let position: uint32 = 0; position < count; position += 1) {
         const item = tree.items.row(position);
-        if (position !== 0 && is<FunctionItem>(item)) code.out.line();
-        printItem(code, item);
-        code.out.line();
+        if (position !== 0 && is<FunctionItem | ClassItem>(item)) code.out.line();
+        const first = !is<Import>(item) || position === 0 || !beside(tree, position - 1, item.specifier);
+        const last = !is<Import>(item) || position + 1 === count || !beside(tree, position + 1, item.specifier);
+        printItem(code, item, first, last);
+        if (last) code.out.line();
     }
     const text = code.out.finish();
     const mappings = code.out.mappings();
-    return new PrintedModule(text, mappings);
+    return new PrintedModule(text, mappings, code.out.paths());
 }

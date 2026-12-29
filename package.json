@@ -1,6 +1,7 @@
 {
   "name": "@tsonic/javascript",
   "version": "0.3.0",
+  "private": true,
   "description": "The Tsonic compiler for JavaScript.",
   "license": "MIT",
   "type": "module",
@@ -30,17 +31,26 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "prepack": "node scripts/check-dist.mjs",
+    "test:self": "TSONIC_SELF=1 node --test test/self/self.test.mjs",
     "test": "npm run build && node --test --test-concurrency=2 \"test/**/*.test.mjs\""
-  },
-  "publishConfig": {
-    "access": "public"
   },
   "dependencies": {
     "@tsonic/node-js": "0.3.0",
-    "typescript": "6.0.3"
+    "typescript": "6.0.3",
+    "@tsonic/common": "0.3.0"
   },
   "devDependencies": {
-    "@tsonic/host": "file:../tsonic",
-    "@types/node": "25.9.1"
+    "@tsonic/host": "file:../tsonic"
+  },
+  "tsonic": {
+    "target": "js",
+    "runtime": {
+      "package": "@tsonic/common",
+      "platform": "@tsonic/platform-js",
+      "failure": {
+        "module": "common:failure",
+        "factory": "makeReport"
+      }
+    }
   }
 }

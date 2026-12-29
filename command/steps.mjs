@@ -43,8 +43,6 @@ function partsOf({ kind, empty, of, inputs, rest, result }) {
     if (kind === "nullable") return [empty === "undefined" ? "undefined" : "null", [of]];
     if (kind === "union") return [kind, of.map(row => row.form)];
     if (kind === "function") return [rest ? "rest" : kind, [...inputs, result]];
-    // The library passes on what it got from the program.
-    if (kind === "type") return ["same", []];
     return [kind, ["list", "spread", "task", "promise"].includes(kind) ? [of] : []];
 }
 
@@ -57,9 +55,9 @@ function* conversion(value) {
 // How the backend calls the kinds of the reader that need no form of their own. A member has no access: it is reached by its object.
 const forms = { method: "function", static: "function" };
 
-function* call({ id, kind, access, name, inputs, result }) {
+function* call({ id, kind, access, name, inputs, result }, path) {
     const { module, how, name: exported } = access ?? { module: "", how: "object", name };
-    yield ["function", id, forms[kind] ?? kind, module, how, exported];
+    yield ["function", id, forms[kind] ?? kind, access?.source ? path(access.source) : module, how, exported];
     if (kind === "static") yield ["static", name];
     // The output makes plain data itself.
     if (kind !== "make") for (const value of [...inputs, result]) yield* conversion(value);
@@ -78,25 +76,33 @@ function* object({ id, fields }) {
 
 // The links for the functions that a program can reach. `loads` says whether the output can load the module of an import,
 // and `contentOf` gives the state of a library now.
-export function* linkSteps(sites, modules, { loads, contentOf }) {
-    const homes = new Map(modules.map(row => [JSON.stringify([row.instance, row.module]), row])), refused = new Set(), states = new Map();
+export function* linkSteps(sites, modules, { loads, path, contentOf }) {
+    const homes = new Map(modules.map(row => [JSON.stringify([row.instance, row.module]), row])), states = new Map();
     const current = ({ instance, content, origin }) => {
-        if (!states.has(instance)) states.set(instance, origin === null || contentOf(origin) === content);
+        if (!states.has(instance)) {
+            try { states.set(instance, origin === null || contentOf(origin) === content); }
+            catch (error) {
+                if (!error.code) throw error;
+                states.set(instance, false);
+            }
+        }
         return states.get(instance);
     };
     for (const { id, instance, module, name } of sites) {
         const home = homes.get(JSON.stringify([instance, module]));
         if (home === undefined) continue;
         if (!current(home)) {
-            refused.add(name + " of " + instance + " is described from another state of the library.");
-            continue;
+            yield ["refuse", name + " of " + instance + " is described from another state of the library.", id];
+            return;
         }
         // The backend compares the number of links with the functions.
         for (const link of home.links.filter(row => row.id === id)) {
-            if (link.access === undefined || link.access === null || loads(link.access)) yield* call(link);
-            else refused.add(name + " of " + instance + " is in a copy of " + link.access.module + " that the output cannot load.");
+            if (link.access === undefined || link.access === null || loads(link.access)) yield* call(link, path);
+            else {
+                yield ["refuse", name + " of " + instance + " is in a copy of " + link.access.module + " that the output cannot load.", id];
+                return;
+            }
         }
     }
     for (const row of modules) for (const link of row.links) if (link.kind === "data") yield* object(link);
-    for (const reason of refused) yield ["refuse", reason];
 }

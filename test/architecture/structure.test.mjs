@@ -13,7 +13,14 @@ const { checkTargetReads } = await shared("target-reads.mjs");
 test("all JavaScript compiler inputs read the checked program only through part 24", async () => {
     const sources = new Map();
     await targetSources(process.cwd(), (path, bytes) => sources.set(path, bytes.toString()), () => {});
-    sources.set("compiler/target.d.ts", await readFile("compiler/target.d.ts", "utf8"));
+    for (const folder of ["command", "compiler", "libraries"]) {
+        for (const file of await filesOf(folder)) {
+            if (/\.(ts|js|mjs|mts)$/.test(file)) sources.set(file, await readFile(file, "utf8"));
+        }
+    }
+    for (const file of ["command/target.ts", "command/reader.mojo.ts", "libraries/describe.mjs", "compiler/target.d.ts"]) {
+        assert.ok(sources.has(file), file);
+    }
     assert.ok(sources.has("src/index.ts"));
     assert.ok(sources.has(formats().source));
     checkTargetReads(sources);
@@ -21,11 +28,13 @@ test("all JavaScript compiler inputs read the checked program only through part 
 
 // What the rows of a `Program` refer to.
 const program = ["@program/", "@core/", "@types/", "@names/declarations/standard", "@patterns/pattern", "@source/project", "@source/external", "@source/facts", "@syntax/tokens/operators"];
-const general = ["@base/", "@platform/", "@patterns/characters", "tsonic/", "platform/format.ts"];
+const general = ["@base/", "@platform/", "platform/format.ts"];
 const backend = {
     folders: ["tree", "runtime", "printer", "layout", "selection", "emit", "project"],
     outside(source, target) {
-        const printing = /^(tree|runtime|printer)\//.test(source);
+        if (source.startsWith("runtime/")) return target.startsWith("@base/") || target === "@platform/core";
+        if (target === "@patterns/characters") return source.startsWith("printer/");
+        const printing = /^(tree|printer)\//.test(source);
         return (printing ? general : general.concat(program)).some(start => target.startsWith(start));
     },
     levels: [],
@@ -43,6 +52,14 @@ test("a folder imports only from earlier ones, and nothing is declared without a
         if (path.endsWith(".ts")) files.set(path.replaceAll("\\", "/"), await readFile("src/" + path, "utf8"));
     }
     checkStructure(backend, files);
+    for (const [file, code] of files) {
+        if (!file.startsWith("runtime/")) continue;
+        for (const [, all, names] of code.matchAll(/import (type )?\{([^}]+)\} from "@platform\/core"/g)) {
+            for (const name of names.split(",")) {
+                assert.match(name.trim(), all ? /^(ImplicitlyCopyable|mut|uint32)$/ : /^type (ImplicitlyCopyable|mut|uint32)$/, file);
+            }
+        }
+    }
     assert.deepEqual(unused(files), []);
 });
 
@@ -50,7 +67,7 @@ test("the rules refuse a later folder and a stage of the frontend that a program
     const from = path => `import type { A } from "${path}";`;
     inspect(backend, "emit/a.ts", from("../selection/links.js") + from("@core/bodies/body"));
     for (const [file, path] of [["selection/a.ts", "../emit/body.js"], ["printer/a.ts", "../layout/layout.js"],
-        ["tree/a.ts", "@core/bodies/body"], ["emit/a.ts", "@typing/bodies/check"], ["emit/a.ts", "@names/resolution/scopes"]]) {
+        ["tree/a.ts", "@core/bodies/body"], ["tree/a.ts", "@patterns/characters"], ["runtime/a.ts", "@platform/list"], ["emit/a.ts", "@typing/bodies/check"], ["emit/a.ts", "@names/resolution/scopes"]]) {
         assert.throws(() => inspect(backend, file, from(path)), /imports/);
     }
 });
@@ -87,7 +104,7 @@ test("no written file has more than 600 lines and each folder has one subject", 
     const files = (await Promise.all([...layers, "test"].map(filesOf))).flat();
     checkFolders(files);
     for (const file of files) {
-        if (/\.(ts|js|mjs|mts)$|^test\/replay\/corpus\/.*\.json$/.test(file)) checkLength(file, await readFile(file, "utf8"));
+        if (/\.(ts|js|mjs|mts)$|^test\/programs\/corpus\/.*\.json$/.test(file)) checkLength(file, await readFile(file, "utf8"));
     }
     for (const ending of ["", "\n"]) {
         const lines = count => Array.from({ length: count }, () => "// one").join("\n") + ending;
@@ -95,7 +112,7 @@ test("no written file has more than 600 lines and each folder has one subject", 
         assert.throws(() => checkLength("a.ts", lines(601)), /601 lines/);
     }
     const twenty = Array.from({ length: 20 }, (_, i) => "src/a/value" + i + ".ts");
-    checkFolders([...twenty, "src/a/value0.mjs", "src/a/value0.rules.json", "src/a/value0.out"]);
+    checkFolders([...twenty, "src/a/value0.mjs", "src/a/value0.out"]);
     assert.throws(() => checkFolders([...twenty, "src/a/extra.ts"]), /src\/a has 21 units, limit 20/);
     assert.throws(() => checkFolders(["test/a.test.mjs"]), /test subject/);
     assert.throws(() => checkFolders(["src/helpers/a.ts"]), /Missing subject/);

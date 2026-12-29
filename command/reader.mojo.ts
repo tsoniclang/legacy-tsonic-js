@@ -1,3 +1,4 @@
+import { attr, native } from "lang:attributes";
 // The command on a Mojo host. Files stay local. One process reads the JavaScript types (LLD 07).
 import { InputBytes } from "@platform/input";
 import { input as bytes } from "@mojo/bytes";
@@ -7,8 +8,11 @@ import { dirname, join, relative } from "node:path";
 import { quoted } from "@command/output/json";
 
 export function input(content: owned<uint8[]>): InputBytes { return bytes(move(content)); }
+attr(native({ fails: true, reenters: false, thread: "program", requires: "nothing" }));
 export declare function program(): string;
+attr(native({ fails: true, reenters: false, thread: "program", requires: "nothing" }));
 export declare function runtime(): string;
+attr(native({ fails: true, reenters: false, thread: "program", requires: "nothing" }));
 declare function exchange(file: string, request: string): string;
 
 // encodeURI on a relative file path, with question and fragment markers escaped.
@@ -50,26 +54,6 @@ function answer(file: string, request: string): ObjectValue {
     return move(result);
 }
 
-function names(result: owned<ObjectValue>): string[] {
-    let names: string[] = [];
-    for (const row of result.list("names")) {
-        if (!is<TextValue>(row)) throw new Error("Expected a JavaScript name");
-        names.add(row.text);
-    }
-    return move(names);
-}
-
-export function exported(path: string): string[] {
-    return names(answer(path, '["exported",' + quoted(path) + ']'));
-}
-
-export function named(folder: string, paths: string[]): string[] {
-    if (paths.count === 0) return [];
-    let parts: string[] = [];
-    for (const path of paths) parts.add(quoted(path));
-    return names(answer(paths[0], '["named",' + quoted(folder) + ',[' + parts.join(",") + ']]'));
-}
-
 export class Reader {
     private pending: string[];
     private first: string;
@@ -83,9 +67,10 @@ export class Reader {
         this.at = 0;
     }
 
-    use(this: mut<Reader>, instance: string, folder: string, name: string): void {
+    use(this: mut<Reader>, instance: string, folder: string, name: string, source: string | null): void {
         if (this.first.isEmpty) this.first = name + " in " + folder;
-        this.pending.add('["use",' + quoted(instance) + "," + quoted(folder) + "," + quoted(name) + "]");
+        this.pending.add('["use",' + quoted(instance) + "," + quoted(folder) + "," + quoted(name) + ","
+            + (source === null ? "null" : quoted(source)) + "]");
     }
 
     name(this: mut<Reader>, name: string): void { this.pending.add('["name",' + quoted(name) + "]"); }

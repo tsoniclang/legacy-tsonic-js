@@ -30,6 +30,7 @@ class Box implements Reader {
 export function box(): Box { return new Box(); }
 interface Reader { read(): int32; }
 export function reader(a: Reader): int32 { return a.read(); }
+export function release(a: owned<Reader>): void {}
 export function lower(a: mut<int32>, b: mut<int32>): mut<int32, a | b> {
     if (a < b) return a;
     return b;
@@ -58,10 +59,11 @@ export declare function consume(f: ((arg0: number) => string)): string;
 export declare function choose(a: null | string | number): void;
 export declare function update<$Key0 extends string | number>(n: globalThis.Record<$Key0, number>, $key0: $Key0): void;
 export declare function later(): globalThis.Promise<number>;
-export declare function values(): globalThis.Generator<number, void, unknown>;
+export declare function values(): globalThis.Omit<globalThis.Generator<number, void, undefined>, "throw">;
 export declare function lines(): globalThis.AsyncIterable<string>;
 export declare function box(): { size: number; };
 export declare function reader(a: import("./handles.js").Reader$code): number;
+export declare function release(a: import("./handles.js").Reader$code): void;
 export declare function lower<$Key0 extends string | number, $Key1 extends string | number>(a: globalThis.Record<$Key0, number>, $key0: $Key0, b: globalThis.Record<$Key1, number>, $key1: $Key1, $keys: (string | number | null)[]): object;
 export declare function maybe(x: null | string): null | string;
 export declare function returned(): import("./handles.js").Reader$code;
@@ -82,8 +84,16 @@ const twice: bigint = double(3n);
 const price: Promise<number> = api.later();
 const names: AsyncIterable<string> = api.lines();
 const values: Iterable<number> = api.values();
+function* native() { yield 1; }
+const accept = (items: ReturnType<typeof api.values>) => items;
+accept(native()).return();
+for (const item of api.values()) { const n: number = item; }
+// @ts-expect-error A sequence has no throw request.
+api.values().throw(new Error());
 const size: number = api.box().size;
-api.reader(api.returned());
+const view = api.returned();
+api.reader(view);
+api.release(view);
 api.useBag(api.bag());
 api.consume(x => x.toString());
 api.maps(new Map([["one", { key: "one", value: 1 }]]), new Set([1]));
@@ -105,15 +115,15 @@ api.box().read();
 `;
 
 test("selected library declarations agree with direct and package imports", () => {
-    const handle = { category: "handle", identity: true };
-    const ctor = { fails: true, reenters: false, thread: "any", requires: "nothing", inputs: [] };
+    const classes = ["Bag", "File"].map(name => `attr(native({ category: "handle", identity: true }),
+    { constructor: native({ fails: true, reenters: false, thread: "any", requires: "nothing" }) });
+export declare class ${name} implements Copy { constructor(); }`);
     const names = ["double", "grams", "bits", "fixed", "list", "bytes", "maps", "consume", "choose", "update", "later",
-        "values", "lines", "box", "reader", "lower", "maybe", "returned", "shifted", "record", "slice", "bag", "file", "useBag", "force"];
+        "values", "lines", "box", "reader", "release", "lower", "maybe", "returned", "shifted", "record", "slice", "bag", "file", "useBag", "force"];
     const output = compile({
         "main.ts": main,
         "other.ts": "export function twice(a: int64): int64 { return a * 2; }",
-        "native.ts": "export declare class Bag implements ImplicitlyCopyable { constructor(); } export declare class File implements ImplicitlyCopyable { constructor(); }",
-        "native.rules.json": JSON.stringify({ Bag: handle, "Bag.constructor": ctor, File: handle, "File.constructor": ctor }),
+        "native.ts": ['import { attr, native } from "lang:attributes";', ...classes].join("\n"),
         "native.mjs": "export class Bag {} export class File {}",
     }, { names });
     const { cwd, manifest } = output;
@@ -123,7 +133,9 @@ test("selected library declarations agree with direct and package imports", () =
     assert.equal(readFileSync(join(cwd, "package.json"), "utf8"), '{"type":"module","private":true}');
     exercise(output, `
         assert.equal(api.double(4n), 8n);
-        assert.equal(api.reader(api.returned()), 1);
+        const view = api.returned();
+        assert.equal(api.reader(view), 1);
+        api.release(view);
         assert.equal(api.box().read, undefined);
         const a = [3], b = { n: 1 }, key = [];
         const base = api.lower(a, 0, b, "n", key);
@@ -151,7 +163,10 @@ test("each root keeps its own aliases, including records used only in declaratio
             export function raw(x: Unknown): void {}`,
     }, { names, settings: { targets: { js: { exports: { "a.ts": names, "b.ts": ["display", "raw"] } } } } });
     assert.match(text(result, "module0.d.ts"), /export type Unused = \{ note: string; \};/);
-    assert.match(text(result, "module1.d.ts"), /display\(x: Cost\): number;/);
+    // P24 publishes the first selected alias for the signature. The
+    // second root retains its own spelling for imports by the client.
+    assert.match(text(result, "module1.d.ts"), /export type Cost = /);
+    assert.match(text(result, "module1.d.ts"), /display\(x: import\("\.\/module0\.js"\)\.Units\): number;/);
     assert.match(text(result, "module1.d.ts"), /raw\(x: unknown \/\* opaque JavaScript value \*\//);
     write(result.cwd, "both.mts", `import { show, raise, type Units, type Unused } from "./out/module0.mjs";
         import { display, type Cost } from "./out/module1.mjs";
@@ -313,4 +328,50 @@ test("a caller returns a delivered owner through a selected entry with the exact
     write(output.cwd, "close.mts", `import { open, close } from "./out/${entry.module}"; close(5, await open());`);
     run(output.cwd, [...args, "close.mts"]);
     exercise(output, "api.close(5, await api.open());");
+});
+
+test("an owned result names all its receivers in selection order at the path of the duty", () => {
+    const files = { "main.ts": `
+        class Ticket { @drop drop(this: mut<Ticket>): void {} }
+        export function group(): { tickets: Ticket[] } { return { tickets: [new Ticket()] }; }
+        export function hand(a: owned<Ticket>, b: owned<Ticket>): void {}
+        export function give(code: int32, b: owned<Ticket>): void {}
+        export function all(items: owned<Ticket[]>): void {}
+    ` };
+    const rows = names => compile(files, { names }).manifest.exports[0].takeBack;
+    const path = ["field:tickets", "element"];
+    assert.deepEqual(rows(["group", "give", "hand"]), [
+        { entry: 1, parameter: 1, path },
+        { entry: 2, parameter: 0, path },
+        { entry: 2, parameter: 1, path },
+    ]);
+    assert.deepEqual(rows(["group", "hand", "all"]), [{ entry: 2, parameter: 0, path: ["field:tickets"] }]);
+});
+
+test("an owner in a nullable result uses its member name unless the entire result is taken back", () => {
+    const files = { "main.ts": `
+        class Ticket { @drop drop(this: mut<Ticket>): void {} }
+        export function get(on: boolean): Ticket | null { if (on) return new Ticket(); return null; }
+        export function one(t: owned<Ticket>): void {}
+        export function maybe(t: owned<Ticket | null>): void {}
+    ` };
+    const rows = names => compile(files, { names }).manifest.exports[0].takeBack;
+    assert.deepEqual(rows(["get", "one"]), [{ entry: 1, parameter: 0, path: ["Ticket"] }]);
+    assert.deepEqual(rows(["get", "one", "maybe"]), [{ entry: 2, parameter: 0, path: [] }]);
+});
+
+test("a callable result has a duty only for a selected closure with a visible end", () => {
+    const files = { "main.ts": `
+        class Ticket { @drop drop(this: mut<Ticket>): void {} number(): int32 { return 2; } }
+        type Read = () => int32;
+        export function plain(): Read { return (): int32 => 1; }
+        function read(t: Ticket): int32 { return t.number(); }
+        export function held(): Read { const t = new Ticket(); return move((): int32 => read(t)); }
+        export function end(f: owned<Read>): void {}
+    ` };
+    exercise(compile(files, { names: ["plain"] }), "assert.equal(api.plain()(), 1);");
+    compile(files, { names: ["held"], reject: /JS_EXPORT No selected export takes back/ });
+    const result = compile(files, { names: ["held", "end"] });
+    assert.deepEqual(result.manifest.exports[0].takeBack, [{ entry: 1, parameter: 0, path: [] }]);
+    exercise(result, "const f = api.held(); assert.equal(f(), 2); api.end(f);");
 });

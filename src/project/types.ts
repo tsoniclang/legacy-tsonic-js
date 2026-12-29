@@ -1,42 +1,47 @@
+import { IdList } from "@base/identity/list";
+import type { Selection } from "@program/targets/selection/selection";
+import { rowAt, rowCount } from "@platform/list";
 import type { Types } from "@types/formation/formation";
 import { TextIndex } from "@base/text/text-index";
+import { CapturePart, ImplementationPart } from "@program/types/type-contents";
 import type { TypeNames } from "@program/types/public-names";
 import { opaque } from "../selection/entries.js";
 import type { OutputModules } from "../selection/modules.js";
 import { type Uint32Vector, zeros } from "@base/identity/uint32-vector";
 import { libraryAsyncSequence, librarySequence, libraryTask } from "@names/declarations/standard";
-import { type borrow, is, type mut, type uint32 } from "@platform/core";
+import { type borrow, Error, is, type mut, type uint32 } from "@platform/core";
 import type { Program } from "@program/rows/program";
 import type { ModuleId } from "@source/project";
-import { kindError, kindFloat16, kindMatch, kindNever, kindPosition, kindRecord, kindRegExp, kindVoid } from "@types/domains/domains";
-import { ClassType, InterfaceType, type TypeId } from "@types/rows/type-rows";
+import { kindError, kindFloat16, kindNever, kindRecord, kindVoid } from "@types/domains/domains";
+import { ClassType, InterfaceType, type TypeId, type TypeRow } from "@types/rows/type-rows";
 import type { Layout } from "../layout/layout.js";
-import { ArrayShape, formObject, FunctionShape, ListShape, MapShape, NumberShape, ObjectShape, PlainShape, replaceable,
-    ResourceShape, SliceShape, UnionShape, ViewShape, wide } from "../layout/model/shape.js";
+import { ArrayShape, formObject, FunctionShape, ListShape, NumberShape, ObjectShape, PlainShape, replaceable, ResourceShape,
+    SliceShape, UnionShape, ViewShape, wide } from "../layout/model/shape.js";
 import { concat, decimal } from "../platform/format.js";
 import { aliasName, memberName, quote } from "../printer/words.js";
 import { Writer } from "../printer/writer.js";
 
-// The stack is local to the declaration. A root can give a different name to the same closed type.
+// Each root has a private queue of structural declarations. Opaque
+// brands belong to the whole library.
 export class Declaration {
     out: Writer;
     readonly prefix: string;
-    active: Uint32Vector;
+    labels: Uint32Vector;
+    pending: IdList<TypeRow>;
+    expanding: boolean;
     branded: Uint32Vector;
     brands: Writer;
     hasBrands: boolean;
-    depth: uint32;
-    remaining: uint32;
 
     constructor(count: uint32, prefix: string) {
         this.prefix = prefix;
-        this.out = new Writer();
-        this.active = zeros(count);
+        this.out = new Writer("");
+        this.labels = zeros(count);
+        this.pending = new IdList<TypeRow>();
+        this.expanding = false;
         this.branded = zeros(count);
-        this.brands = new Writer();
+        this.brands = new Writer("");
         this.hasBrands = false;
-        this.depth = 0;
-        this.remaining = 0;
     }
 
     key(this: mut<Declaration>, i: uint32, first: boolean): void {
@@ -46,7 +51,23 @@ export class Declaration {
         this.out.text(" extends string | number");
     }
 
-    begin(this: mut<Declaration>): void { this.remaining = 16384; }
+    clear(this: mut<Declaration>): void {
+        for (let i: uint32 = 0; i < this.pending.count(); i += 1) {
+            this.labels.replace(this.pending.at(i).position, 0);
+        }
+        this.pending.clear();
+    }
+
+    reference(this: mut<Declaration>, type: TypeId): void {
+        let index = this.labels.at(type.position);
+        if (index === 0) {
+            this.pending.append(type);
+            index = this.pending.count();
+            this.labels.replace(type.position, index);
+        }
+        this.out.text(concat(this.prefix, "Shape"));
+        this.out.text(decimal(index));
+    }
 }
 
 export function property(out: mut<Writer>, name: string): void {
@@ -57,23 +78,49 @@ export function property(out: mut<Writer>, name: string): void {
 export class PublicTypes {
     readonly program: borrow<Program, program>;
     readonly layout: borrow<Layout, layout>;
-    private readonly names: borrow<TypeNames, names>;
+    private readonly names: borrow<TypeNames, selection>;
     private readonly modules: borrow<OutputModules, modules>;
     private readonly root: ModuleId;
     private indirect: TextIndex;
+    private references: Uint32Vector;
 
-    constructor(program: Program, layout: Layout, root: ModuleId, names: TypeNames, modules: OutputModules) {
+    constructor(program: Program, layout: Layout, root: ModuleId, selection: Selection, modules: OutputModules) {
         this.program = program;
         this.layout = layout;
-        this.names = names;
+        this.names = selection.names;
         this.modules = modules;
         this.root = root;
         this.indirect = new TextIndex(program.aliases());
+        this.references = zeros(program.types.count());
+        let queue = new IdList<TypeRow>();
+        for (let i: uint32 = 0; i < rowCount(selection.entries); i += 1) {
+            const entry = rowAt(selection.entries, i);
+            if (!entry.root.same(root)) continue;
+            const signature = program.instance(entry.instance).signature;
+            this.visit(queue, signature.result);
+            for (let j: uint32 = 0; j < signature.inputs.count; j += 1) {
+                this.visit(queue, program.input(program.at(signature.inputs, j)).type);
+            }
+        }
         for (let i: uint32 = 0; i < program.aliases(); i += 1) {
             const row = program.alias(i);
             if (!row.root.same(root)) continue;
             if (!aliasName(row.name)) this.indirect.intern(row.name);
+            this.visit(queue, row.type);
         }
+        for (let i: uint32 = 0; i < queue.count(); i += 1) {
+            for (let at = selection.contents.first(queue.at(i)); at !== 0; at = selection.contents.next(at)) {
+                const part = selection.contents.edge(at);
+                // Dispatch objects and environments are private to the module.
+                if (part.exposure && !is<CapturePart | ImplementationPart>(part.path)) this.visit(queue, part.type);
+            }
+        }
+    }
+
+    private visit(this: mut<PublicTypes>, queue: mut<IdList<TypeRow>>, type: TypeId): void {
+        const before = this.references.at(type.position);
+        if (before === 0) queue.append(type);
+        if (before < 2) this.references.replace(type.position, before + 1);
     }
 
     local(prefix: string, name: string): string {
@@ -83,7 +130,7 @@ export class PublicTypes {
 
     write(d: mut<Declaration>, type: TypeId): void {
         const alias = this.names.alias(type);
-        if (alias === null) this.expand(d, type);
+        if (alias === null) this.unnamed(d, type);
         else if (alias.root.same(this.root)) d.out.text(this.local(d.prefix, alias.name));
         else if (memberName(alias.name)) {
             const home = this.modules.at(this.modules.position(alias.root));
@@ -91,25 +138,61 @@ export class PublicTypes {
             d.out.text(home.stem);
             d.out.text(".js\").");
             d.out.text(alias.name);
-        } else this.expand(d, type);
+        } else this.unnamed(d, type);
+    }
+
+    // Repeated objects have one definition. Queue nested compound types
+    // too, so the call stack is independent of the depth of the graph.
+    private unnamed(d: mut<Declaration>, type: TypeId): void {
+        if ((d.expanding || this.references.at(type.position) > 1) && this.compound(type)) {
+            d.reference(type);
+            return;
+        }
+        this.expand(d, type);
+    }
+
+    private compound(type: TypeId): boolean {
+        if (this.program.types.kind(type).same(kindRecord)) return true;
+        if (!this.layout.shapes.closed(type)) return false;
+        const shape = this.layout.shapes.at(type);
+        // Union alternatives are already flat. Keep a choice of simple
+        // scalar values inline even if several signatures spell it.
+        if (is<UnionShape>(shape)) {
+            for (let i: uint32 = 0; i < shape.count; i += 1) {
+                const member = this.program.types.alternative(type, i);
+                if (!this.layout.shapes.closed(member)) return true;
+                if (!is<PlainShape | NumberShape>(this.layout.shapes.at(member))) return true;
+            }
+            return false;
+        }
+        return is<ObjectShape | ArrayShape | ListShape | SliceShape | FunctionShape | ResourceShape>(shape);
     }
 
     expand(d: mut<Declaration>, type: TypeId): void {
-        if (d.active.at(type.position) !== 0) {
-            d.out.text("unknown /* unnamed recursive type */");
-            return;
-        }
-        // A small graph can expand into an exponential number of anonymous fields.
-        if (d.depth >= 128 || d.remaining === 0) {
-            d.out.text("unknown /* structural expansion limit */");
-            return;
-        }
-        d.remaining -= 1;
-        d.active.replace(type.position, 1);
-        d.depth += 1;
+        const outer = d.expanding;
+        d.expanding = true;
         this.shape(d, type);
-        d.depth -= 1;
-        d.active.replace(type.position, 0);
+        d.expanding = outer;
+    }
+
+    definitions(d: mut<Declaration>): void {
+        for (let i: uint32 = 0; i < d.pending.count(); i += 1) {
+            const type = d.pending.at(i);
+            if (this.program.types.kind(type).same(kindRecord)) {
+                d.out.text("interface ");
+                d.reference(type);
+                d.out.text(" ");
+                this.expand(d, type);
+            } else {
+                d.out.text("type ");
+                d.reference(type);
+                d.out.text(" = ");
+                this.expand(d, type);
+                d.out.text(";");
+            }
+            d.out.line();
+        }
+        d.clear();
     }
 
     private shape(d: mut<Declaration>, type: TypeId): void {
@@ -117,11 +200,8 @@ export class PublicTypes {
         if (kind.same(kindVoid)) d.out.text("void");
         else if (kind.same(kindNever)) d.out.text("never");
         else if (kind.same(kindError)) d.out.text("globalThis.Error");
-        else if (kind.same(kindPosition)) d.out.text("{ readonly text: string; readonly at: number }");
-        else if (kind.same(kindRegExp)) d.out.text("globalThis.RegExp");
-        else if (kind.same(kindMatch)) d.out.text("globalThis.RegExpExecArray");
         else if (kind.same(kindRecord)) this.record(d, type);
-        else if (!this.layout.shapes.closed(type)) d.out.text("unknown /* no closed layout */");
+        else if (!this.layout.shapes.closed(type)) throw new Error("Missing layout for a selected type");
         else this.closed(d, type);
     }
 
@@ -143,7 +223,6 @@ export class PublicTypes {
             }
         } else if (is<FunctionShape>(shape)) this.callback(d, type);
         else if (is<ViewShape>(shape)) this.view(d, type);
-        else if (is<MapShape>(shape)) this.map(d, type, shape);
         else if (is<ResourceShape>(shape)) this.resource(d, shape);
         else if (is<ArrayShape>(shape)) {
             if (shape.half) d.out.text("globalThis.Float16Array");
@@ -193,27 +272,12 @@ export class PublicTypes {
             if (field.frozen) d.out.text("readonly ");
             property(d.out, field.name);
             d.out.text(": ");
-            if (replaceable(this.program.types, field.type, field.content.mutable())) {
+            if (replaceable(this.program.types, field.type, field.content.local())) {
                 d.out.text("unknown /* borrowed field storage */");
             } else this.write(d, field.type);
             d.out.text("; ");
         }
         d.out.text("}");
-    }
-
-    private map(d: mut<Declaration>, type: TypeId, shape: MapShape): void {
-        const key = this.program.types.argument(type, 0);
-        const value = shape.value;
-        d.out.text(value === null ? "globalThis.Set<" : "globalThis.Map<");
-        this.write(d, key);
-        if (value !== null) {
-            d.out.text(", { key: ");
-            this.write(d, key);
-            d.out.text("; value: ");
-            this.write(d, value);
-            d.out.text(" }");
-        }
-        d.out.text(">");
     }
 
     private resource(d: mut<Declaration>, shape: ResourceShape): void {
@@ -224,9 +288,9 @@ export class PublicTypes {
             d.out.text("unknown /* runtime resource */");
             return;
         }
-        d.out.text(task ? "globalThis.Promise<" : sequence ? "globalThis.Generator<" : "globalThis.AsyncIterable<");
+        d.out.text(task ? "globalThis.Promise<" : sequence ? "globalThis.Omit<globalThis.Generator<" : "globalThis.AsyncIterable<");
         this.write(d, item);
-        d.out.text(sequence ? ", void, unknown>" : ">");
+        d.out.text(sequence ? ", void, undefined>, \"throw\">" : ">");
     }
 
     // A key belongs to its own base. In particular two writable arguments can use different keys.
@@ -248,7 +312,7 @@ export class PublicTypes {
         const types: borrow<Types> = this.program.types;
         let first = true;
         for (let i: uint32 = 0; i < types.parameterCount(type); i += 1) {
-            if (!replaceable(types, types.parameterType(type, i), types.parameterAccess(type, i).mutable())) continue;
+            if (!replaceable(types, types.parameterType(type, i), types.parameterAccess(type, i).local())) continue;
             d.key(i, first);
             first = false;
         }
@@ -263,7 +327,7 @@ export class PublicTypes {
         d.out.text("(");
         for (let i: uint32 = 0; i < count; i += 1) {
             const input = types.parameterType(type, i);
-            const place = replaceable(types, input, types.parameterAccess(type, i).mutable());
+            const place = replaceable(types, input, types.parameterAccess(type, i).local());
             if (i !== 0) d.out.text(", ");
             d.out.text("arg");
             d.out.text(decimal(i));
@@ -272,7 +336,7 @@ export class PublicTypes {
             else this.write(d, input);
         }
         const result = types.resultType(type);
-        const place = replaceable(types, result, types.resultBinding(type).access.mutable());
+        const place = replaceable(types, result, types.resultBinding(type).access);
         if (place) {
             if (count !== 0) d.out.text(", ");
             d.out.text("keys: (string | number | null)[]");
@@ -316,7 +380,6 @@ export class PublicTypes {
 
     private view(d: mut<Declaration>, type: TypeId): void {
         const shape = this.program.types.at(type).shape;
-        d.out.text("/* Obtain from the library. The caller cannot build the dispatch table. */ ");
         if (is<InterfaceType>(shape)) this.brand(d, type, this.program.name(shape.declaration));
         else d.out.text("unknown /* unavailable interface */");
     }

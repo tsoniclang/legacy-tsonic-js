@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { compilerIndex, loadCompiler } from "../../scripts/compiler/load-compiler.mjs";
-import { commandPackage } from "../../scripts/command-package.mjs";
+import { compilerIndex, loadCompiler } from "../../scripts/load-compiler.mjs";
 import { startText } from "../../scripts/first-command.mjs";
 import { unicodeError, unicodeSource } from "../support/mappings.mjs";
-import { command as program } from "../support/project.mjs";
+import { command as program, installCommand } from "../support/project.mjs";
 
 const shared = path => import(new URL("../test/cases/command/" + path, import.meta.resolve("@tsonic/host/build")));
 const { casesOf, exercise, launch } = await shared("cases.mjs");
@@ -22,6 +21,7 @@ function command(cwd, words) {
 const contract = "test/command/js";
 await mkdir(".temp", { recursive: true });
 const folder = await mkdtemp(resolve(".temp/command-js-"));
+installCommand(folder);
 const { version } = JSON.parse(await readFile("package.json", "utf8"));
 
 const { checkPackages } = await shared("packages.mjs");
@@ -65,39 +65,6 @@ test("the command package finds its native files through linked script and outpu
     assert.equal(reader.Reader, (await import("../../command/reader.mjs")).Reader);
 });
 
-test("the command builds itself, and the result builds the same", async () => {
-    const whole = join(folder, "whole"), made = join(whole, "out/js");
-    await commandPackage(whole);
-    const written = { code: 0, output: "Wrote out/js\n", errors: "" };
-    // One generation alone took a minute under load. Keep the usual limit for ordinary projects.
-    const build = (executable, ...prefix) => launch(executable, prefix, whole, ["build"], { timeout: 5 * 60_000 });
-    assert.deepEqual(await build(process.execPath, program), written);
-    if (native) {
-        const reference = await treeOf(made);
-        await rename(made, join(whole, "out/reference"));
-        assert.deepEqual(await build(native), written);
-        const generated = await treeOf(made);
-        assert.deepEqual(Object.keys(generated), Object.keys(reference));
-        assert.deepEqual(Object.keys(reference).filter(file => reference[file] !== generated[file]), []);
-    }
-    // The output has relative paths, so the first result moves to a folder at the same depth.
-    await rename(made, join(whole, "out/first"));
-    const { exports: entries } = JSON.parse(await readFile(join(whole, "out/first/manifest.json"), "utf8"));
-    await writeFile(join(whole, "out/start.mjs"), startText(entries, "./first"));
-    assert.deepEqual(await build(process.execPath, join(whole, "out/start.mjs")), written);
-    const first = await treeOf(join(whole, "out/first")), second = await treeOf(made);
-    assert.deepEqual(Object.keys(second), Object.keys(first));
-    assert.ok(Object.keys(first).length > 500);
-    assert.deepEqual(Object.keys(first).filter(path => first[path] !== second[path]), []);
-    // The package has the same modules. Its build writes no maps, and it names the native files and the sources of its library
-    // from another folder. With the names of these sources the numbers of a tag can change.
-    const plain = text => text.replace(/^\/\/# sourceMappingURL=.*\n/m, "").replace(/^(import .* from) "(?:\.\.\/.*|\.\/platform\.mjs)";$/gm, '$1 "native";')
-        .replace(/^const site = .*node-js.*$/m, "const site = library;").replace(/\btag(: | === )\d+/g, "tag$1n");
-    const modules = Object.keys(first).filter(path => /^module\d+\.mjs$/.test(path)), installed = await treeOf("dist/compiler");
-    assert.deepEqual(Object.keys(installed).filter(path => /^module\d+\.mjs$/.test(path)), modules);
-    assert.deepEqual(modules.filter(path => plain(installed[path]) !== plain(first[path])), []);
-});
-
 test("the file that starts the command is the one that a program gets", async () => {
     const at = join(folder, "start");
     await mkdir(at);
@@ -128,10 +95,9 @@ if (native) test("the native host needs Node only for JavaScript and identifies 
     assert.deepEqual(await run("check"), diagnostic);
 
     await writeFile(source, 'import { show } from "./native";\nexport function main(): void { show(1); }');
-    await writeFile(join(at, "src/native.ts"), "export declare function show(value: int32): void;");
-    await writeFile(join(at, "src/native.rules.json"), JSON.stringify({
-        show: { fails: false, thread: "any", requires: "nothing", inputs: [{}] },
-    }));
+    await writeFile(join(at, "src/native.ts"), `import { attr, native } from "lang:attributes";
+attr(native({ fails: false, thread: "any", requires: "nothing" }));
+export declare function show(value: int32): void;`);
     await writeFile(join(at, "src/native.mjs"), "export function show(value) { console.log(value); }");
     const missing = await run("build");
     assert.notEqual(missing.code, 0);
@@ -149,18 +115,19 @@ if (native) test("the native host needs Node only for JavaScript and identifies 
 });
 
 test("the shared two-arrows case emits host calls without a device or kernel function", async () => {
-    const url = new URL("../test/cases/corpus/modules/kernels/calls.json", import.meta.resolve("@tsonic/host/build"));
-    const { rules } = JSON.parse(await readFile(url, "utf8"));
-    const { modules } = rules.flatMap(rule => rule.cases).find(item => item.name === "two-arrows");
+    const { readCases } = await shared("../read.mjs");
+    const [{ content: { modules } }] = await readCases(["modules/kernels/calls:two-arrows"]);
     const entry = modules.find(item => item.module === "entry.ts");
     const host = modules.find(item => item.module === "native.ts");
     const at = await sourceProject("two-arrows", [
         'import { run } from "./entry";',
         'export function main(): void { run(); }',
     ]);
-    for (const row of [entry, host]) await writeFile(join(at, "src", row.module), row.text);
-    const facts = Object.fromEntries(host.named.map(row => [row.name, row.facts]));
-    await writeFile(join(at, "src/native.rules.json"), JSON.stringify(facts));
+    await writeFile(join(at, "src", entry.module), entry.text);
+    await writeFile(join(at, "src", host.module), `import { attr, native } from "lang:attributes";
+attr(native({ fails: false, reenters: false, thread: "program", requires: "nothing" }),
+    { f: native({ escapes: "no", accepts: "kernel", calls: ["during", "repeated"] }) });
+${host.text}`);
     await writeFile(join(at, "src/native.mjs"), [
         "export function each(kernel) {",
         "    if (kernel !== null) throw new Error('Unexpected host function');",
@@ -176,18 +143,14 @@ test("a checked kernel supplies no JavaScript callable, while a shared helper st
     const at = join(folder, "kernels");
     await mkdir(join(at, "src"), { recursive: true });
     await writeFile(join(at, "tsonic.json"), '{ "main": "src/main.ts", "targets": ["js"] }');
-    await writeFile(join(at, "src/kernel.ts"), [
-        "export declare class At implements ImplicitlyCopyable { readonly index: uint32; }",
-        "export declare function launch(n: uint32, fn: (at: At) => void): void;",
-        "export declare function deviceOnly(value: uint32): void;",
-    ].join("\n"));
-    await writeFile(join(at, "src/kernel.rules.json"), JSON.stringify({
-        At: { category: "value", device: true },
-        launch: { thread: "program", requires: "nothing", fails: true, reenters: false, inputs: [
-            {}, { escapes: "no", calls: ["during", "repeated"], accepts: "kernel" },
-        ] },
-        deviceOnly: { thread: "any", requires: "nothing", fails: false, reenters: false, inputs: [{}], device: true },
-    }));
+    await writeFile(join(at, "src/kernel.ts"), `import { attr, native } from "lang:attributes";
+attr(native({ category: "value", device: true }));
+export declare class At implements Copy { readonly index: uint32; }
+attr(native({ thread: "program", requires: "nothing", fails: true, reenters: false }),
+    { fn: native({ escapes: "no", calls: ["during", "repeated"], accepts: "kernel" }) });
+export declare function launch(n: uint32, fn: (at: At) => void): void;
+attr(native({ thread: "any", requires: "nothing", fails: false, reenters: false, device: true }));
+export declare function deviceOnly(value: uint32): void;`);
     // There is deliberately no host implementation of deviceOnly.
     await writeFile(join(at, "src/kernel.mjs"), [
         "export function launch(n, fn) {",
@@ -278,7 +241,7 @@ test("an acknowledged read leaves the next read checked and test mode checks bot
         const result = await command(at, args);
         assert.equal(result.code, 0, result.errors);
         const text = await readFile(join(at, "out/js/module0.mjs"), "utf8");
-        assert.equal(text.match(/throw bounds\("Index"/g)?.length, expected);
+        assert.equal(text.match(/bounds\("Index"/g)?.length, expected);
         assert.deepEqual(await execute("out/js/start.mjs", [], at), { code: 0, output: "", errors: "" });
     }
 });
@@ -312,4 +275,28 @@ test("the compiler package supplies its own Location argument and keeps direct e
     for (const bad of [{ result: "Location" }, { parameters: ["Direct", "Location"] }, { parameters: ["Other"] }]) {
         assert.throws(() => compilerIndex([{ ...row, ...bad }]), /Unexpected compiler entry convention/);
     }
+});
+
+for (const kind of ["direct", "link into output", "link in output"]) test("check protects a native re-export input, " + kind, async () => {
+    const at = join(folder, kind), output = join(at, "out/js"), src = join(at, "src/js");
+    await mkdir(src, { recursive: true });
+    await mkdir(output, { recursive: true });
+    await writeFile(join(output, ".tsonic"), "js\ntsonic-js 0.3.0\n");
+    await writeFile(join(at, "tsonic.json"), JSON.stringify({ main: "src/main.ts", targets: ["js"], native: "{target}/{path}" }));
+    await writeFile(join(at, "src/main.ts"), 'import { now } from "./bell"; export function main(): void { now(); }');
+    await writeFile(join(at, "src/bell.ts"), `import { attr, native } from "lang:attributes";
+attr(native({ fails: false, reenters: false, thread: "any", requires: "nothing" }));
+export declare function now(): float64;`);
+    const inside = join(output, "essential.mjs"), outside = join(src, "part.mjs");
+    const body = "export const now = () => 1;";
+    await writeFile(kind === "link in output" ? outside : inside, body);
+    if (kind === "link in output") await symlink(outside, inside);
+    if (kind === "link into output") await symlink(inside, outside);
+    const from = kind === "link into output" ? 'export { now } from "./part.mjs";' : 'export * from "../../out/js/essential.mjs";';
+    await writeFile(join(src, "bell.mjs"), from);
+    const result = await command(at, ["check"]);
+    assert.equal(result.code, 1, result.errors + result.output);
+    assert.match(result.errors, /FILE04/);
+    assert.match(result.errors, /essential\.mjs/);
+    assert.equal(await readFile(inside, "utf8"), body);
 });

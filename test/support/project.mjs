@@ -1,17 +1,27 @@
 import { program } from "../../command/reader.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // The command of the package, as it was built.
 export const command = fileURLToPath(new URL("start.mjs", import.meta.resolve("@tsonic/javascript")));
 
+// A checkout command has the same installed identity as a packed one.
+export function installCommand(folder) {
+    const modules = join(folder, "node_modules/@tsonic");
+    mkdirSync(modules, { recursive: true });
+    symlinkSync(dirname(dirname(command)), join(modules, "javascript"), "dir");
+}
+
 export function sandbox(files = {}) {
     const parent = resolve(process.env.TMPDIR || ".temp");
     mkdirSync(parent, { recursive: true });
-    const cwd = mkdtempSync(join(parent, "tsonic-js-"));
+    const folder = mkdtempSync(join(parent, "tsonic-js-"));
+    installCommand(folder);
+    const cwd = join(folder, "project");
+    mkdirSync(cwd);
     write(cwd, "package.json", '{"type":"module","private":true}');
     for (const [file, text] of Object.entries(files)) write(cwd, file, text);
     return cwd;
@@ -23,7 +33,7 @@ export function write(cwd, file, text) {
 
 export function run(cwd, args, { env = {}, status = 0 } = {}) {
     const result = spawnSync(process.execPath, args, {
-        cwd, timeout: 15000, encoding: "utf8", env: { ...process.env, FAIL_OBSERVATION: "0", ...env },
+        cwd, timeout: args[0] === command ? 60_000 : 15_000, encoding: "utf8", env: { ...process.env, FAIL_OBSERVATION: "0", ...env },
     });
     assert.ifError(result.error);
     assert.equal(result.status, status, args.join(" ") + "\n" + result.stdout + result.stderr);

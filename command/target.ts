@@ -1,14 +1,15 @@
 // The target `js`.
 import type { InputBytes } from "@platform/input";
-import { rowAt, rowCount } from "@platform/list";
+import { List, rowAt, rowCount } from "@platform/list";
+import type { FailurePlan } from "@program/targets/selection/failure";
 import type { Program } from "@program/rows/program";
-import { programModules } from "@index";
-import type { ModuleRow } from "@public/program";
+import { Id } from "@base/identity/id";
+import type { ModuleKey } from "@source/project";
 import { commandLine, pathArgument } from "@command/output/line";
 import { Output } from "@command/output/output";
 import { realFolder, shown } from "@command/package/sources";
 import { Answer } from "@command/project/answer";
-import { Plan } from "@command/project/plan";
+import { type Entry, Plan } from "@command/project/plan";
 import { Question } from "@command/project/question";
 import { Fields } from "@command/settings/fields";
 import { installed } from "@command/package/npm";
@@ -16,13 +17,13 @@ import { Installed, Target } from "@command/target";
 import { join } from "node:path";
 import type { JavaScriptRequest } from "../src/selection/request";
 import { createChoices, createOptions, emitJavaScript, prepareJavaScript, selectEntry, selectName } from "../src/index";
-import { JavaScriptProject } from "../src/project/emission";
+import { JavaScriptFile, JavaScriptProject } from "../src/project/emission";
 import type { InternalError } from "../src/selection/diagnostic";
 import { describe } from "./describe";
 import { link } from "./links";
 import { manifestText } from "./manifest";
 import { mapComment, mapPath, mapText } from "./maps";
-import { Reader, input, pathTo, program, runtime } from "./reader";
+import { Reader, input, program, runtime } from "./reader";
 import { configure } from "./settings";
 
 export class JavaScript implements Target {
@@ -36,7 +37,7 @@ export class JavaScript implements Target {
 
     name(): string { return "js"; }
     program(): string { return program(); }
-    ending(): string { return ".mjs"; }
+    sourceEnding(): string { return ".js"; }
     input(content: owned<uint8[]>): InputBytes { return input(move(content)); }
     configure(this: mut<JavaScript>, own: mut<Fields>, plan: mut<Plan>): void { this.worker = configure(own, plan); }
 
@@ -50,6 +51,8 @@ export class JavaScript implements Target {
         let options = createOptions(this.worker);
         options.test = plan.test;
         let choices = createChoices();
+        const failure: borrow<FailurePlan | null> = plan.failure;
+        if (failure !== null) choices.report.plan(failure);
         if (plan.entries.count === 0 && program.main === null) {
             for (let i: uint32 = 0; i < program.entries(); i += 1) selectEntry(choices, i);
         }
@@ -60,7 +63,11 @@ export class JavaScript implements Target {
         const preparation = prepareJavaScript(program, choices);
         const issue = preparation.issue;
         if (issue !== null) {
-            output.refuse("JS_EXPORT", issue.reason);
+            const at = issue.position;
+            if (at !== null && at < plan.entries.count) {
+                const entry: borrow<Entry> = plan.entries[at];
+                output.refuse("JS_EXPORT", `${issue.reason} concrete function export ${entry.name} in ${entry.module}`);
+            } else output.refuse("JS_EXPORT", issue.reason);
             return;
         }
         const request: borrow<JavaScriptRequest | null> = preparation.request;
@@ -100,18 +107,18 @@ npx tsonic new js`;
 function write(project: JavaScriptProject, output: mut<Output>, folder: string): void {
     const real = realFolder(folder);
     for (let i: uint32 = 0; i < rowCount(project.declarations); i += 1) {
-        const file = rowAt(project.declarations, i);
+        const file: borrow<JavaScriptFile> = rowAt(project.declarations, i);
         output.text(file.path, file.text);
     }
     for (let position: uint32 = 0; position < rowCount(project.files); position += 1) {
-        const file = rowAt(project.files, position);
-        const source = file.source;
-        if (source === null) {
+        const file: borrow<JavaScriptFile> = rowAt(project.files, position);
+        const sources: borrow<List<string> | null> = file.sources;
+        if (sources === null) {
             output.text(file.path, file.text);
             continue;
         }
         output.text(file.path, file.text + mapComment(file.path));
-        output.text(mapPath(file.path), mapText(pathTo(real, source), file.mappings));
+        output.text(mapPath(file.path), mapText(real, sources, file.mappings));
     }
     for (let position: uint32 = 0; position < rowCount(project.runtime); position += 1) {
         const name = rowAt(project.runtime, position);
@@ -124,10 +131,9 @@ function write(project: JavaScriptProject, output: mut<Output>, folder: string):
 
 // The position in the program of a module of the package itself.
 function rootOf(program: Program, module: string): uint32 {
-    const rows = programModules(program);
-    for (let position: uint32 = 0; position < rowCount(rows); position += 1) {
-        const row: borrow<ModuleRow> = rowAt(rows, position);
-        if (row.instance === "project" && row.module === module) return position;
+    for (let position: uint32 = 0; position < program.modules(); position += 1) {
+        const row = program.module(new Id<ModuleKey>(position));
+        if (row.packageInstance === "project" && row.name === module) return position;
     }
     throw new Error(`The program has no module ${module}`);
 }

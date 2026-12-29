@@ -1,18 +1,24 @@
+import { guard, type LoopGuard } from "@program/reads/guard";
 import { Addresses } from "../../layout/loans/addresses.js";
 import { Id } from "@base/identity/id";
-import { type Uint32Vector, zeros } from "@base/identity/uint32-vector";
+import { Uint32Vector, zeros } from "@base/identity/uint32-vector";
 import type { TypeId } from "@types/rows/type-rows";
 import type { Body } from "@core/bodies/body";
 import { Edge, wayFailed } from "@core/bodies/edge";
-import { Possible } from "@core/bodies/release";
+import { Possible, type Release } from "@core/bodies/release";
 import { Advance, Produce } from "@core/operations/control";
 import { filled, wholeSlot } from "@core/bodies/fillers";
 import { ClosureBuild } from "@core/operations/build";
+import { opAdd, opMultiply, opSubtract } from "@syntax/tokens/operators";
+import { modeWrapping } from "@types/domains/operators";
+import { Arithmetic } from "@core/operations/compute";
+import { wide } from "../../layout/model/shape.js";
 import { Pin } from "@core/operations/transfer";
 import type { OperationId } from "@core/operations/operation";
 import { type Place, type PlaceId, selector } from "@core/storage/place";
 import type { Slot, SlotId } from "@core/storage/slot";
 import type { Verified } from "@core/bodies/verified";
+import { chain } from "@program/reads/chain";
 import { type Nesting, nesting, ordered, type Original, Site } from "@program/reads/nesting";
 import type { Program } from "@program/rows/program";
 import type { BodyForm } from "@core/bodies/function";
@@ -24,7 +30,16 @@ import { replaceable } from "../../layout/model/shape.js";
 import { FaultSite } from "./frame.js";
 import { inputSlot } from "../../layout/model/input.js";
 
-// The body that is translated, with the answers about it. Nothing here changes.
+// A nested bigint result can wait for its enclosing sum to reduce it.
+function reducesLater(code: Verified, consumer: OperationId, producer: OperationId): boolean {
+    const outer = code.body.row(consumer).operation;
+    if (!is<Arithmetic>(outer) || !wide(outer.domain) || !outer.policy.same(modeWrapping)) return false;
+    if (!outer.operator.same(opAdd) && !outer.operator.same(opSubtract)) return false;
+    const inner = code.body.row(producer).operation;
+    if (!is<Arithmetic>(inner) || !outer.domain.same(inner.domain) || !inner.policy.same(modeWrapping)) return false;
+    return inner.operator.same(opAdd) || inner.operator.same(opSubtract) || inner.operator.same(opMultiply);
+}
+
 // A for-await body starts too late to choose a cleanup on a rejected
 // request. Expand that request when it has work outside the iterator.
 function explicitRequest(code: Verified, operation: OperationId): boolean {
@@ -40,6 +55,21 @@ function explicitRequest(code: Verified, operation: OperationId): boolean {
 }
 
 export class Source {
+    // Use the checked supplier, never the spelling or the callable signature.
+    ends(type: TypeId, place: PlaceId | SlotId): boolean {
+        if (!this.layout.releasing.has(type) || this.layout.classes.delivery(type) !== null) return false;
+        const supplier = this.code.end(place);
+        if (supplier === null) return true;
+        const id = supplier.closure;
+        if (id === null) return false;
+        const body: borrow<Body> = this.program.closure(id).code.body;
+        for (let i: uint32 = 0; i < body.captures.count; i += 1) {
+            const slot = body.slot(body.at(body.captures, i));
+            if (slot.content.owned() && this.layout.releasing.has(slot.type)) return true;
+        }
+        return false;
+    }
+
     readonly program: borrow<Program, program>;
     readonly layout: borrow<Layout, layout>;
     readonly code: borrow<Verified, code>;
@@ -48,6 +78,12 @@ export class Source {
     private inline: Uint32Vector;
     private originals: Uint32Vector;
     private readonly nesting: Nesting;
+
+    caseCount(choice: OperationId): uint32 {
+        const selection = chain(this.program, this.code, this.nesting, choice);
+        return selection === null ? 0 : selection.count();
+    }
+
     // Temporaries with a loan that a closure takes, and loans that only name a place.
     private captured: Uint32Vector;
     // Results of a `Pin`. They hold nothing.
@@ -58,7 +94,7 @@ export class Source {
     private kept: Uint32Vector;
 
     constructor(program: Program, layout: Layout, code: Verified, body: uint32, form: BodyForm) {
-        this.addresses = new Addresses(code, layout.shapes);
+        this.addresses = new Addresses(program.types, code, layout.shapes, layout.inputs, body);
         this.program = program;
         this.layout = layout;
         this.code = code;
@@ -68,7 +104,7 @@ export class Source {
         this.captured = zeros(code.body.slotCount());
         this.kept = zeros(code.body.slotCount());
         this.pins = zeros(code.body.slotCount());
-        this.iterators = zeros(form.waits ? code.body.slotCount() : 0);
+        this.iterators = new Uint32Vector(code.body.slotCount());
         this.inline = zeros(code.body.slotCount());
         this.originals = zeros(code.body.operationCount());
         for (let position: uint32 = 0; position < code.body.slotCount(); position += 1) {
@@ -79,8 +115,14 @@ export class Source {
         for (let id = code.nextReached(0); id !== null; id = code.nextReached(id.position + 1)) {
             const operation = code.body.row(id).operation;
             if (is<ClosureBuild>(operation)) this.captures(code.body, operation);
-            else if (is<Advance>(operation) && is<Produce>(operation.item) && operation.item.waits) {
-                this.iterators.replace(operation.source.position, explicitRequest(code, id) ? 2 : 1);
+            else if (is<Advance>(operation) && is<Produce>(operation.item)) {
+                const slot = operation.source;
+                const expanded = explicitRequest(code, id);
+                let mode: uint32 = 0;
+                if (operation.item.waits) mode = expanded ? 2 : 3;
+                else if (!expanded && !layout.outside.gives(code.body.slot(slot).type)) mode = 1;
+                this.iterators.extend(slot.position + 1);
+                this.iterators.replace(slot.position, mode);
             }
             else if (is<Pin>(operation)) this.pins.replace(operation.result.position, 1);
             const uses = code.uses(id);
@@ -92,7 +134,16 @@ export class Source {
                 if (source !== null && this.unclaimed(source)) this.originals.replace(source.copy.position, source.place.position + 1);
                 if (!at.here) continue;
                 const slot = inputSlot(code, use);
-                if (slot !== null) this.inline.replace(slot.position, 1);
+                if (slot !== null) this.inline.replace(slot.position, is<Arithmetic>(operation) && reducesLater(code, id, at.producer) ? 2 : 1);
+            }
+        }
+        // Synchronous IteratorClose cannot replace a body failure by a later close failure.
+        if (this.iterators.count() !== 0) {
+            for (let i: uint32 = 0; i < code.releaseCount(); i += 1) {
+                const slot = wholeSlot(code.body, code.release(new Id<Release>(i)).place);
+                if (slot !== null && slot.position < this.iterators.count() && this.iterators.at(slot.position) === 1) {
+                    this.iterators.replace(slot.position, 0);
+                }
             }
         }
     }
@@ -115,12 +166,18 @@ export class Source {
         return at === 0 ? null : new Id<Place>(at - 1);
     }
 
-    implicit(slot: SlotId): boolean { return this.form.waits && this.iterators.at(slot.position) === 1; }
+    header(id: OperationId): LoopGuard | null { return guard(this.code, this.nesting, id); }
+
+    implicit(slot: SlotId): boolean {
+        if (slot.position >= this.iterators.count()) return false;
+        const mode = this.iterators.at(slot.position);
+        return mode === 1 || mode === 3;
+    }
 
     expanded(place: PlaceId): boolean {
         if (!this.form.waits) return false;
         const slot = wholeSlot(this.code.body, place);
-        return slot !== null && this.iterators.at(slot.position) === 2;
+        return slot !== null && slot.position < this.iterators.count() && this.iterators.at(slot.position) === 2;
     }
 
     // Only the dedicated loop slot is closed by JavaScript itself.
@@ -172,6 +229,8 @@ export class Source {
         return this.inline.at(id.position) !== 0 && !this.pin(id) && this.named(id) === null && this.captured.at(id.position) === 0 && this.kept.at(id.position) === 0;
     }
 
+    reducedBySum(id: SlotId): boolean { return this.inline.at(id.position) === 2 && this.nested(id); }
+
     // Whether nobody uses what the operation computes. The output has nothing for it.
     spared(id: OperationId): boolean { return this.nesting.spares(id); }
 
@@ -186,12 +245,12 @@ export class Source {
     // A named local path is already the referent. Other change slots hold a base and key.
     addressed(id: SlotId): boolean {
         const slot = this.slot(id);
-        return this.named(id) === null && replaceable(this.program.types, slot.type, slot.content.mutable());
+        return this.named(id) === null && replaceable(this.program.types, slot.type, slot.content.local()) && !this.layout.inputs.direct(this.body, id);
     }
 
     returnsKey(): boolean {
         const result = this.code.body.result;
-        return result !== null && replaceable(this.program.types, result.type, result.content.mutable());
+        return result !== null && replaceable(this.program.types, result.type, result.content.local());
     }
 
     rootType(place: Place): TypeId { return rootType(this.program, this.code.body, place); }

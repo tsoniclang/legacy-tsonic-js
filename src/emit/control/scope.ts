@@ -1,12 +1,14 @@
 import type { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { Edge, type EdgeWay, wayClosed, wayCompleted, wayFailed, wayLeft } from "@core/bodies/edge";
-import { type ActionId, Empty, Install, Possible, Replace, type StartId } from "@core/bodies/release";
+import { Empty, FirstStore, Install, Possible, Replace, Shorten, type StartId } from "@core/bodies/release";
 import type { ScopeId } from "@core/storage/marks";
 import { Start, Yield } from "@core/operations/control";
 import type { OperationId } from "@core/operations/operation";
+import type { Verified } from "@core/bodies/verified";
 import { appendRow, popRow } from "@platform/list";
 import { type borrow, Error, is, type mut, type origins, type uint32 } from "@platform/core";
+import type { Block } from "../../tree/block.js";
 import { Binding } from "../../tree/binding.js";
 import { operatorEqual } from "../../tree/operator.js";
 import { If, type Statement, Variable } from "../../tree/statement.js";
@@ -15,7 +17,7 @@ import { Open, Routes } from "../releases/routes.js";
 import type { Frame } from "../frame/frame.js";
 import type { Region } from "@program/targets/control/regions";
 import type { Projection } from "@program/targets/control/releases";
-import { actions } from "../releases/tails.js";
+import { actions, Installation } from "../releases/tails.js";
 import type { Source } from "../frame/source.js";
 import { needsCase, protect } from "../releases/handler.js";
 
@@ -36,7 +38,7 @@ export class Scopes {
         const region: borrow<Region | null> = this.projection.region(scope);
         if (region === null) throw new Error("Missing projected region");
         let state: Id<Binding> | null = null;
-        if (needsCase(this.source.code, scope, region)) {
+        if (needsCase(this.routes, scope, region)) {
             const binding = frame.link.tree.bindings.add(new Binding("route"));
             frame.statement(new Variable(binding, null));
             state = binding;
@@ -52,32 +54,58 @@ export class Scopes {
         protect(frame, this.routes, open, region, body);
     }
 
+    // A collection helper ends its entire detached range before throwing.
+    // That exception leaves by FailedEnd of EndRemaining, including at a map hit.
+    private transfer(start: StartId, way: EdgeWay): StartId | null {
+        const answer = this.source.code.answer(start);
+        if (!is<Possible>(answer)) return null;
+        const site = this.source.code.start(start).site;
+        if (is<Edge>(site)) return site.way.same(way) ? start : null;
+        if (!is<Shorten>(site) || !way.same(wayFailed)) return null;
+        const range = this.source.code.route(answer.route).first;
+        if (range === null || !this.projection.fails(range)) return null;
+        return this.routes.failure(range);
+    }
+
+    // Each waiting id already includes the close at entry to this finalizer.
+    // An end that fails in this arm uses that action's own FailedEnd start.
+    private dispatch(frame: mut<Frame>, id: StartId, store: Installation | null): void {
+        const code: borrow<Verified> = this.source.code;
+        const answer = code.answer(id);
+        if (!is<Possible>(answer)) return;
+        const waiting = code.start(id).waiting;
+        const selector = this.routes.name(waiting);
+        if (selector !== null) frame.enter();
+        if (store === null) this.routes.select(frame, id);
+        this.routes.flags.apply(frame, id);
+        if (store !== null) {
+            const first = code.route(answer.route).first;
+            const actionsHere = actions(frame, this.routes, first, null, store);
+            for (let i: uint32 = 0; i < actionsHere.count(); i += 1) frame.include(actionsHere.at(i));
+        }
+        if (selector === null || waiting === null) return;
+        const rows = frame.leave();
+        if (rows.count() === 0) return;
+        const value = reference(frame.link.tree, selector);
+        const expected = integer(frame.link.tree, waiting.position);
+        const condition = binary(frame.link.tree, operatorEqual, value, expected);
+        const block = frame.link.tree.block(rows);
+        frame.statement(new If(condition, block, null));
+    }
+
     // A native throw or return from yield bypasses the success statements.
     private on(this: mut<Scopes>, frame: mut<Frame>, op: OperationId, way: EdgeWay, save: boolean): void {
         const starts = this.source.code.starts(op);
         for (let i: uint32 = 0; i < starts.count; i += 1) {
-            const id = this.source.code.at(starts, i);
-            const site = this.source.code.start(id).site;
-            if (!is<Edge>(site) || !site.way.same(way) || !is<Possible>(this.source.code.answer(id))) continue;
-            const waiting = this.source.code.start(id).waiting;
-            const selector = this.routes.name(waiting);
-            if (selector === null || waiting === null) {
-                this.routes.select(frame, id);
-                if (save) this.routes.flags.before(frame, id);
-                else this.routes.flags.apply(frame, id);
-                return;
-            }
-            frame.enter();
-            this.routes.select(frame, id);
-            this.routes.flags.apply(frame, id);
-            const rows = frame.leave();
-            if (rows.count() === 0) continue;
-            const value = reference(frame.link.tree, selector);
-            const expected = integer(frame.link.tree, waiting.position);
-            const condition = binary(frame.link.tree, operatorEqual, value, expected);
-            const block = frame.link.tree.block(rows);
-            frame.statement(new If(condition, block, null));
+            const id = this.transfer(this.source.code.at(starts, i), way);
+            if (id === null) continue;
+            if (save) this.routes.flags.save(frame, id);
+            this.dispatch(frame, id, null);
         }
+    }
+
+    branch(this: mut<Scopes>, frame: mut<Frame>, operation: OperationId, way: EdgeWay): void {
+        this.on(frame, operation, way, false);
     }
 
     before(this: mut<Scopes>, frame: mut<Frame>, operation: OperationId): void {
@@ -101,45 +129,43 @@ export class Scopes {
             const start = region.exits.at(i);
             const site = this.source.code.start(start).site;
             if (!is<Empty>(site) || !site.block.same(region.block)) continue;
-            this.routes.select(frame, start);
-            this.routes.flags.apply(frame, start);
+            this.dispatch(frame, start, null);
         }
-    }
-
-    private replaceStart(operation: OperationId): StartId | null {
-        const starts = this.source.code.starts(operation);
-        for (let i: uint32 = 0; i < starts.count; i += 1) {
-            const id = this.source.code.at(starts, i);
-            if (is<Replace>(this.source.code.start(id).site) && is<Possible>(this.source.code.answer(id))) return id;
-        }
-        return null;
-    }
-
-    private first(operation: OperationId): ActionId | null {
-        const start = this.replaceStart(operation);
-        if (start === null) return null;
-        const answer = this.source.code.answer(start);
-        return is<Possible>(answer) ? this.source.code.route(answer.route).first : null;
     }
 
     previousWork(operation: OperationId): boolean {
-        for (let at = this.first(operation); at !== null; at = this.source.code.action(at).then) {
-            if (this.projection.changes(at).count() !== 0) return true;
-            if (!is<Install>(this.source.code.action(at).work) && this.projection.work(at)) return true;
+        const code: borrow<Verified> = this.source.code;
+        const starts = code.starts(operation);
+        for (let i: uint32 = 0; i < starts.count; i += 1) {
+            const start = code.at(starts, i);
+            if (!is<Replace>(code.start(start).site)) continue;
+            const answer = code.answer(start);
+            if (!is<Possible>(answer)) continue;
+            if (this.projection.changes(start).count() !== 0) return true;
+            const first = code.route(answer.route).first;
+            if (is<FirstStore>(code.replaced(start))) {
+                if (first !== null && this.projection.changes(first).count() !== 0) return true;
+                continue;
+            }
+            for (let at = first; at !== null; at = code.action(at).then) {
+                if (this.projection.changes(at).count() !== 0) return true;
+                if (!is<Install>(code.action(at).work) && this.projection.work(at)) return true;
+            }
         }
         return false;
     }
 
-    previousThrows(operation: OperationId): boolean {
-        for (let at = this.first(operation); at !== null; at = this.source.code.action(at).then) {
-            if (this.projection.fails(at)) return true;
+    replace(frame: mut<Frame>, operation: OperationId, store: Block): void {
+        const code: borrow<Verified> = this.source.code;
+        const starts = code.starts(operation);
+        const install = new Installation(store, false);
+        for (let i: uint32 = 0; i < starts.count; i += 1) {
+            const id = code.at(starts, i);
+            if (is<Replace>(code.start(id).site)) this.dispatch(frame, id, install);
         }
-        return false;
-    }
-
-    previous(frame: mut<Frame>, operation: OperationId): IdList<Statement> {
-        const start = this.replaceStart(operation);
-        if (start !== null) this.routes.flags.apply(frame, start);
-        return actions(frame, this.routes, this.first(operation), null, null);
+        for (let i: uint32 = 0; i < store.count; i += 1) {
+            const statement = frame.link.tree.identity(store, i);
+            frame.include(statement);
+        }
     }
 }

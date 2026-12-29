@@ -8,6 +8,12 @@ starts the native JavaScript compiler. Node runs the emitted modules.
 JavaScript is one of the [four targets in Tsonic 0.3.0](https://github.com/tsoniclang/tsonic/blob/main/docs/handbook/reference/targets.md#which-features-can-i-use).
 It implements CPU vectors one element at a time, checks GPU kernels and
 reports no devices. Raw pointers and allocators are unavailable.
+A reached dedicated start, join, pooled job, scope or condition operation reports
+`JS_PROVIDER`. See [the JavaScript thread contract](docs/design/lld/05-tasks-and-threads.md#checked-transfer-and-thread-providers).
+
+For Tsonic declarations backed by a native implementation, put
+[`attr(native({...}))`](docs/handbook/javascript-imports.md#declaring-a-native-operation-in-tsonic)
+on the declaration. The provider supplies the implementation.
 
 ## Install and run a program
 
@@ -39,12 +45,12 @@ covers applications, libraries and workers.
 ## Build and test
 
 Place matching checkouts of [tsonic](https://github.com/tsoniclang/tsonic) and
-[node-js](https://github.com/tsoniclang/node-js) beside this repository.
+[libs](https://github.com/tsoniclang/libs) beside this repository.
 The tests use a C compiler named `cc`.
 
 ```sh
 (cd ../tsonic && npm ci --ignore-scripts && npm run build)
-(cd ../node-js && npm ci --ignore-scripts)
+(cd ../libs/node-js && npm ci --ignore-scripts)
 npm ci --ignore-scripts
 npm run build
 npm test

@@ -35,16 +35,17 @@ export const intrinsicUint32Array = new Intrinsic("Uint32Array", null);
 export const intrinsicBigInt64Array = new Intrinsic("BigInt64Array", null);
 export const intrinsicBigUint64Array = new Intrinsic("BigUint64Array", null);
 export const intrinsicAtomicsLoad = new Intrinsic("Atomics", "load");
+export const intrinsicAtomicsExchange = new Intrinsic("Atomics", "exchange");
+export const intrinsicAtomicsAdd = new Intrinsic("Atomics", "add");
+export const intrinsicAtomicsCompareExchange = new Intrinsic("Atomics", "compareExchange");
 export const intrinsicAtomicsStore = new Intrinsic("Atomics", "store");
-export const intrinsicMap = new Intrinsic("Map", null);
-export const intrinsicSet = new Intrinsic("Set", null);
 export const intrinsicError = new Intrinsic("Error", null);
 
 // The names that no binding may take, because generated code reaches the global by them.
 export function intrinsicRoot(name: string): boolean {
-    return name === "Promise" || name === "Math" || name === "Number" || name === "BigInt" || name === "Array" || name === "Int8Array"
+    return name === "Symbol" || name === "Object" || name === "Promise" || name === "Math" || name === "Number" || name === "BigInt" || name === "Array" || name === "Int8Array"
         || name === "Float16Array" || name === "Uint8Array" || name === "Int16Array" || name === "Uint16Array" || name === "Int32Array"
         || name === "Uint32Array" || name === "BigInt64Array"
         || name === "BigUint64Array" || name === "Atomics"
-        || name === "Error" || name === "Map" || name === "Set";
+        || name === "Error";
 }

@@ -1,13 +1,15 @@
+import { PairIndex } from "@base/identity/pair-index";
 import type { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { Uint32Vector } from "@base/identity/uint32-vector";
 import { Error, type ImplicitlyCopyable, is, move, type mut, type uint32 } from "@platform/core";
-import type { RuntimeFunction } from "../../runtime/catalog.js";
+import { type RuntimeFunction } from "../../runtime/catalog.js";
 import { Binding } from "../../tree/binding.js";
 import type { Block } from "../../tree/block.js";
-import { Element, type Expression, Reference } from "../../tree/expression.js";
+import { operatorEqual, operatorNotEqual } from "../../tree/operator.js";
+import { Binary, Element, type Expression, Reference } from "../../tree/expression.js";
 import { FloatLiteral, IntegerLiteral, TextLiteral, TruthLiteral, WideLiteral } from "../../tree/literal.js";
-import { Constant, Evaluate, If, Raise, type Statement } from "../../tree/statement.js";
+import { Caught, Constant, Evaluate, If, Protect, Raise, type Statement } from "../../tree/statement.js";
 import { type ExpressionId, integer, list, nothing, reference, text } from "./expression.js";
 import type { Link } from "./link.js";
 import { Storage } from "./storage.js";
@@ -28,10 +30,23 @@ export class FaultSite implements ImplicitlyCopyable {
     }
 }
 
+// try { … } catch (error) { throw errorFrom(error); }
+export function receipt(link: mut<Link>, body: Block): Protect {
+    const caught = link.tree.bindings.add(new Binding("error"));
+    const thrown = reference(link.tree, caught);
+    const error = link.nativeError(thrown);
+    let handler = new IdList<Statement>();
+    handler.append(link.tree.addStatement(new Raise(error)));
+    const block = link.tree.block(handler);
+    return new Protect(body, new Caught(caught, block, null));
+}
+
 // The statements of one body while it is written, and the expressions that no statement has used yet.
 export class Frame {
     link: mut<Link>;
     storage: Storage;
+    // Pairs of selector binding and assigned route in this body.
+    labels: PairIndex;
     private statements: IdList<Statement>;
     // Where the statements of each open block begin.
     private starts: Uint32Vector;
@@ -55,6 +70,7 @@ export class Frame {
     constructor(link: mut<Link>, slots: uint32) {
         this.link = link;
         this.storage = new Storage(slots);
+        this.labels = new PairIndex();
         this.taken = new IdList<Expression>();
         this.read = 0;
         this.statements = new IdList<Statement>();
@@ -183,7 +199,10 @@ export class Frame {
 
     // Computes a value that nothing uses. Reading a name does nothing.
     effect(this: mut<Frame>, value: ExpressionId): void {
-        if (this.stable(value) || is<Reference>(this.link.tree.expressions.at(value))) return;
+        const row = this.link.tree.expressions.at(value);
+        if (this.stable(value) || is<Reference>(row)) return;
+        if (is<Binary>(row) && (row.operator.same(operatorEqual) || row.operator.same(operatorNotEqual))
+            && (this.stable(row.left) || is<Reference>(this.link.tree.expressions.at(row.left))) && this.stable(row.right)) return;
         this.statement(new Evaluate(value));
     }
 
@@ -254,7 +273,7 @@ export class Frame {
         this.flush();
         const call = this.failure(failure, site);
         let yes = new IdList<Statement>();
-        yes.append(this.link.tree.addStatement(new Raise(call)));
+        yes.append(this.link.tree.addStatement(new Evaluate(call)));
         const block = this.link.tree.block(yes);
         this.append(new If(test, block, null));
     }

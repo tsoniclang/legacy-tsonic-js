@@ -10,7 +10,7 @@ import { compile, text as sourceText } from "../support/project.mjs";
 
 const rounds = 15;
 // Measured costs and the work behind these exceptions are in design part 8.
-const limits = new Map([["cuts", 1.5], ["largeCut", 1.5], ["countedWords", 1.5], ["removals", 1.5], ["depth12", 1.5]]);
+const limits = new Map([["cuts", 1.5], ["largeCut", 1.5], ["countedWords", 1.5], ["removals", 1.5], ["tree", 1.25], ["depth12", 1.5]]);
 const text = "a name of some length", longText = "abc{xyz}xy".repeat(100_000);
 export const groups = {
     basics: {
@@ -28,16 +28,27 @@ export const groups = {
         records: [2_000_000], countedWords: [300_000, text], removals: [200_000], choices: [50_000_000],
         optional: [50_000_000], caught: [2_000_000], owners: [2_000_000, 37],
     },
-    waits: { items: [10_000_000], nested: [1_000_000] },
+    waits: {
+        items: [10_000_000], nested: [1_000_000],
+        asyncReady: [100_000], asyncWaiting: [100_000], bodyWaiting: [100_000],
+        delegated: [1_000_000], tree: [1_000_000], passed: [1_000_000], stored: [1_000_000], repeated: [1_000_000],
+    },
+    construction: { fourFields: [10_000_000] },
     depth: { depth2: [60_000], depth12: [12_000] },
 };
 
 export async function prepare(group) {
     const root = import.meta.resolve("@tsonic/host/build");
-    const input = group === "depth" ? new URL("./depth/input.ts", import.meta.url) : new URL("../test/cost/" + group + ".ts", root);
+    const local = group === "depth" || group === "construction";
+    const input = local ? new URL("./" + group + "/input.ts", import.meta.url) : new URL("../test/cost/" + group + ".ts", root);
     const source = readFileSync(input, "utf8");
     const names = Object.keys(groups[group]);
-    const output = compile({ "main.ts": source }, { names });
+    const sources = { "main.ts": source };
+    if (group === "waits") {
+        sources["clock.ts"] = readFileSync(new URL("clock.ts", input), "utf8");
+        sources["clock.mjs"] = readFileSync(new URL("./waits/clock.mjs", import.meta.url), "utf8");
+    }
+    const output = compile(sources, { names });
     if (group === "depth") {
         const code = sourceText(output, output.modules[0]);
         assert.equal(code.match(/^async function /gm)?.length, 2, code);
@@ -54,7 +65,9 @@ export async function prepare(group) {
     assert.deepEqual(Object.keys(hand).sort(), names.toSorted());
     assert.deepEqual(Object.keys(built).sort(), names.toSorted());
     for (const key of Object.keys(raw)) assert.ok(Object.hasOwn(hand, key), key);
-    return { built, hand, raw, files };
+    const clocks = group === "waits"
+        ? [await import(pathToFileURL(join(cwd, "clock.mjs"))), await import("./waits/clock.mjs")] : [];
+    return { built, hand, raw, files, clocks };
 }
 
 async function sample(fn, args) {

@@ -1,19 +1,21 @@
-import type { IdList } from "@base/identity/list";
 import { TextIndex } from "@base/text/text-index";
 import { Uint32Vector, zeros } from "@base/identity/uint32-vector";
+import type { IdList } from "@base/identity/list";
 import type { ExternalId, ExternalKey } from "@core/storage/key";
-import type { Origin } from "@core/storage/origin";
+import type { JavaScriptRequest } from "./request.js";
 import { appendRow, createList, type List, replaceRow, rowAt, rowCount } from "@platform/list";
 import type { External } from "@program/rows/boundary";
 import { Refusal, siteOf } from "@program/targets/refusal";
 import type { Program } from "@program/rows/program";
 import { Supply } from "@program/targets/supply";
-import { Error, type ImplicitlyCopyable, move, type mut, type uint32 } from "@platform/core";
+import { type borrow, Error, type ImplicitlyCopyable, is, move, type mut, type uint32 } from "@platform/core";
 import { concat } from "../platform/format.js";
-import { replaceable, type Shapes } from "../layout/model/shape.js";
+import type { TypeId } from "@types/rows/type-rows";
+import { ObjectShape, replaceable, type Shapes } from "../layout/model/shape.js";
 import type { FloatLiteral, Keyword, TextLiteral, TruthLiteral } from "../tree/literal.js";
-import { type Conversion, Conversions, unknown } from "./conversion.js";
-import { codeProvider } from "./diagnostic.js";
+import { type Conversion, ConversionCheck, Conversions, convertSpread, present, unknown } from "./conversion.js";
+import { codeProvider, inBody } from "./diagnostic.js";
+import { allocatesResult, provided } from "../runtime/catalog.js";
 import { NativeValues } from "./native.js";
 
 // How a function without a body is called.
@@ -46,8 +48,6 @@ const formFunction = new LinkForm("function", false);
 export const formNew = new LinkForm("new", false);
 export const formRead = new LinkForm("read", false);
 export const formWrite = new LinkForm("write", false);
-// The object itself, as one of its base class.
-export const formBase = new LinkForm("base", false);
 // The constructor of a class of plain data. The output makes the object.
 export const formMake = new LinkForm("make", false);
 
@@ -63,7 +63,6 @@ export function formOf(text: string): LinkForm {
     if (text === formNew.label) return formNew;
     if (text === formRead.label) return formRead;
     if (text === formWrite.label) return formWrite;
-    if (text === formBase.label) return formBase;
     if (text === formMake.label) return formMake;
     throw unknown("form of a link", text);
 }
@@ -185,7 +184,10 @@ export class SuppliedLinks {
         replaceRow(this.functions, count - 1, new FunctionLink(last.id, last.form, last.target, name, last.owner));
     }
 
-    convert(this: mut<SuppliedLinks>, conversion: Conversion): void { appendRow(this.conversions, conversion); }
+    convert(this: mut<SuppliedLinks>, conversion: Conversion): void {
+        if (this.owners.count() === 0) throw new Error("A conversion without a function or field");
+        appendRow(this.conversions, conversion);
+    }
 
     object(this: mut<SuppliedLinks>, id: string): void {
         appendRow(this.objects, id);
@@ -202,10 +204,10 @@ export class SuppliedLinks {
 // How many of the inputs and the result are places. Only a native file can have one.
 export function places(program: Program, external: External): uint32 {
     const signature = external.signature;
-    let result: uint32 = replaceable(program.types, signature.result, signature.content.mutable()) ? 1 : 0;
+    let result: uint32 = replaceable(program.types, signature.result, signature.content.local()) ? 1 : 0;
     for (let position: uint32 = 0; position < signature.inputs.count; position += 1) {
         const input = program.input(program.at(signature.inputs, position));
-        if (replaceable(program.types, input.type, input.content.mutable())) result += 1;
+        if (replaceable(program.types, input.type, input.content.local())) result += 1;
     }
     return result;
 }
@@ -261,11 +263,13 @@ export class FunctionLinks {
     direct(program: Program, id: ExternalId): boolean {
         const link = this.at(id);
         if (!link.form.same(formNative) || !link.target.access.same(accessNamed) || link.member !== null) return false;
-        const signature = program.external(id).signature;
-        if (this.native.changes(signature.result) && !replaceable(program.types, signature.result, signature.content.mutable())) return false;
+        const external = program.external(id);
+        if (external.rules.effects.mayFail) return false;
+        const signature = external.signature;
+        if (this.native.changes(signature.result) && !replaceable(program.types, signature.result, signature.content.local())) return false;
         for (let position: uint32 = 0; position < signature.inputs.count; position += 1) {
             const input = program.input(program.at(signature.inputs, position));
-            if (this.native.changes(input.type) && !replaceable(program.types, input.type, input.content.mutable())) return false;
+            if (this.native.changes(input.type) && !replaceable(program.types, input.type, input.content.local())) return false;
         }
         return true;
     }
@@ -287,6 +291,61 @@ export class FunctionLinks {
         return this.conversions.measure(supplied.owners.at(link.owner), supplied.end(link.owner), values);
     }
 
+    // Check data classes on demand. A class may hold another value of the same type.
+    private fieldsFit(program: Program, shapes: Shapes, type: TypeId, check: mut<ConversionCheck>): boolean {
+        if (!shapes.closed(type)) return false;
+        const shape = shapes.at(type);
+        if (!is<ObjectShape>(shape)) return false;
+        const id = shape.external();
+        if (id === null || this.objects.lookup(id) === null) return false;
+        const link = this.object(id);
+        let visible: uint32 = 0;
+        for (let i = link.first; i < link.last; i += 1) {
+            const supplied = this.field(i);
+            if (supplied.fixed === null) visible += 1;
+        }
+        if (visible !== shape.fields.count) return false;
+        for (let i: uint32 = 0; i < shape.fields.count; i += 1) {
+            const field = program.field(program.at(shape.fields, i));
+            let matched = false;
+            for (let j = link.first; j < link.last; j += 1) {
+                const supplied = this.field(j);
+                if (supplied.name !== field.name) continue;
+                if (matched || supplied.fixed !== null) return false;
+                matched = true;
+                const payload = supplied.optional ? present(program, field.type) : field.type;
+                check.add(payload, this.first(supplied.owner));
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    fits(program: Program, shapes: Shapes, external: External, link: FunctionLink, check: mut<ConversionCheck>): boolean {
+        if (link.form.native) return true;
+        const signature = external.signature;
+        if (link.form.same(formMake)) check.object(signature.result);
+        else {
+            let at = this.first(link.owner);
+            for (let i: uint32 = 0; i < signature.inputs.count; i += 1) {
+                if (i === 0 && link.target.access.same(accessObject)) continue;
+                const type = program.input(program.at(signature.inputs, i)).type;
+                if (this.conversions.at(at).kind.same(convertSpread)) {
+                    if (i + 1 !== signature.inputs.count || !shapes.closed(type)) return false;
+                    if (!check.elements(shapes.at(type), at)) return false;
+                } else check.add(type, at);
+                at = this.conversions.after(at);
+            }
+            check.add(signature.result, at);
+        }
+        while (check.fits(program, shapes, this.conversions)) {
+            if (check.data.count() === 0) return true;
+            const data = check.data.pop();
+            if (!this.fieldsFit(program, shapes, data, check)) return false;
+        }
+        return false;
+    }
+
     // The first conversion of a function or a field.
     first(owner: uint32): uint32 { return this.owners.at(owner); }
 }
@@ -303,7 +362,6 @@ function wanted(program: Program, external: External, link: FunctionLink): uint3
     if (places(program, external) !== 0) return null;
     const inputs = object ? count - 1 : count;
     if (link.form.same(formRead)) return inputs === 0 ? 1 : null;
-    if (link.form.same(formBase)) return object && inputs === 0 ? 1 : null;
     if (link.form.same(formWrite)) return inputs === 1 && (object || access.same(accessMember)) ? 2 : null;
     return inputs + 1;
 }
@@ -319,28 +377,48 @@ function lendsTask(program: Program, external: External, native: NativeValues): 
     return false;
 }
 
-// The link of every function without a body that is used. `origins` has the first use of each.
-export function selectLinks(program: Program, shapes: Shapes, used: IdList<ExternalKey>, origins: List<Origin>,
-    supplied: SuppliedLinks): FunctionLinks | Refusal {
+export function runtimeProblem(foreign: boolean, key: string | null): string | null {
+    if (foreign) return "JavaScript cannot call a foreign archive";
+    if (key === null || allocatesResult(key) || provided(key) !== null) return null;
+    return concat("No JavaScript runtime operation for ", key);
+}
+
+// The link of every function without a body that is used. The demand names the first use.
+export function selectLinks(request: JavaScriptRequest, shapes: Shapes, supplied: SuppliedLinks): FunctionLinks | Refusal {
+    const program: borrow<Program> = request.program;
+    const used: borrow<IdList<ExternalKey>> = request.externals;
     let ids = createList<string>();
     for (let position: uint32 = 0; position < rowCount(supplied.functions); position += 1) appendRow(ids, rowAt(supplied.functions, position).id);
     const supply = new Supply(program, used, ids);
     let links = new FunctionLinks(program, shapes, supplied);
+    let check = new ConversionCheck(program.types.count());
     for (let position: uint32 = 0; position < used.count(); position += 1) {
         const id = used.at(position);
         const external = program.external(id);
+        const effects = external.rules.effects;
+        const unsupported = runtimeProblem(effects.foreign !== null, effects.runtime);
+        if (unsupported !== null) return providerRefusal(request, position, unsupported);
+        if (effects.runtime !== null) continue;
         const found = supply.at(position);
         let problem: string | null = null;
-        if (found === null) problem = " has no link";
+        if (found === null) problem = " has no JavaScript provider";
         else if (supply.repeated(position)) problem = " has two links";
         else {
             const link = rowAt(supplied.functions, found);
             const count = wanted(program, external, link);
-            if (count === null || !links.add(id, supplied, found, count)) problem = " has a link that does not fit its inputs";
-            else if (link.form.native && lendsTask(program, external, links.native)) problem = " gets a task that it does not own";
+            if (count === null || !links.add(id, supplied, found, count) || !links.fits(program, shapes, external, link, check)) {
+                problem = " has a link that does not fit its inputs";
+            } else if (link.form.native && lendsTask(program, external, links.native)) problem = " gets a task that it does not own";
         }
         if (problem === null) continue;
-        return new Refusal(codeProvider, concat(external.name, problem), siteOf(program, rowAt(origins, position)));
+        return providerRefusal(request, position, concat(external.name, problem));
     }
     return move(links);
+}
+
+// Reader and backend refusals use the same requesting operation.
+export function providerRefusal(request: JavaScriptRequest, position: uint32, message: string): Refusal {
+    const demand = rowAt(request.selection.demand, request.providerUses.at(position));
+    const refusal = new Refusal(codeProvider, message, siteOf(request.program, demand.origin));
+    return demand.body === null ? refusal : inBody(request.program, demand.body, refusal);
 }

@@ -1,34 +1,26 @@
+import { appendRow, createList, popRow, rowCount } from "@platform/list";
 import { Id } from "@base/identity/id";
 import { IdList } from "@base/identity/list";
 import { type Uint32Vector, zeros } from "@base/identity/uint32-vector";
 import type { LoopId, LoopMark } from "@core/storage/marks";
 import type { Body } from "@core/bodies/body";
-import type { Block } from "@core/storage/block";
-import type { OperationId } from "@core/operations/operation";
-import { BuiltInTarget, Call } from "@core/operations/call";
-import { Loop, Scope, Choose } from "@core/operations/control";
-import { Arithmetic, Compare } from "@core/operations/compute";
-import { Borrow, Write } from "@core/operations/transfer";
-import { type ConstantId, ScalarConstant } from "@core/storage/constant";
+import { Loop, Scope } from "@core/operations/control";
+import { Arithmetic } from "@core/operations/compute";
+import { Write } from "@core/operations/transfer";
 import { opAdd } from "@syntax/tokens/operators";
-import { relationLess } from "@types/domains/operators";
-import { ElementStep, type Operand, type Place, TargetStep } from "@core/storage/place";
 import { domainInt32, domainUInt32 } from "@names/declarations/standard";
-import { isLoop, type Slot, type SlotId } from "@core/storage/slot";
-import { builtCount } from "@types/builtins/operations";
-import { ArrayShape, ListShape } from "../../layout/model/shape.js";
-import { wholeSlot } from "@core/bodies/fillers";
+import { type Slot } from "@core/storage/slot";
 import type { Source } from "../frame/source.js";
 import type { Homes } from "../slots/homes.js";
-import { Binding } from "../../tree/binding.js";
-import { type borrow, type ImplicitlyCopyable, is, move, type mut, type uint32 } from "@platform/core";
-import { Label } from "../../tree/binding.js";
+import { type borrow, is, move, type mut, type uint32 } from "@platform/core";
+import { type Binding, Label } from "../../tree/binding.js";
 import { Assign, Binary, Choice, type Expression, Reference, Sequence, Unary } from "../../tree/expression.js";
-import { IntegerLiteral, TruthLiteral } from "../../tree/literal.js";
+import type { Block } from "../../tree/block.js";
+import { IntegerLiteral, TextLiteral, TruthLiteral, WideLiteral } from "../../tree/literal.js";
 import { operatorAdd, operatorAnd, operatorBitOr, operatorEqual, operatorLess, operatorNot, operatorNotEqual, operatorOr, operatorShiftUnsigned } from "../../tree/operator.js";
-import { Break, Constant, Continue, DoWhile, Evaluate, Group, If, Repeat, type Statement } from "../../tree/statement.js";
+import { Break, Case, Constant, Continue, Raise, Return, Switch, Variable, DoWhile, Evaluate, Group, If, Repeat, type Statement } from "../../tree/statement.js";
 import type { Tree } from "../../tree/tree.js";
-import { binary, type ExpressionId, reference, unary } from "../frame/expression.js";
+import { binary, type ExpressionId, unary } from "../frame/expression.js";
 import type { Frame } from "../frame/frame.js";
 
 export function negated(tree: mut<Tree>, value: ExpressionId): ExpressionId {
@@ -50,12 +42,62 @@ export function choice(tree: mut<Tree>, test: ExpressionId, yes: ExpressionId, n
     return tree.expressions.add(new Choice(test, yes, no));
 }
 
-export function branch(frame: mut<Frame>, test: ExpressionId, yes: IdList<Statement>, no: IdList<Statement>): void {
-    if (yes.count() === 0 && no.count() === 0) {
-        if (!frame.stable(test)) frame.statement(new Evaluate(test));
+function literal(value: Expression): boolean {
+    return is<IntegerLiteral | TextLiteral | TruthLiteral | WideLiteral>(value);
+}
+
+function arm(tree: Tree, block: Block | null): boolean {
+    if (block === null) return true;
+    for (let i: uint32 = 0; i < block.count; i += 1) {
+        const row = tree.statement(block, i);
+        if (!is<Constant | Variable | Evaluate | Return | Raise | Continue>(row)) return false;
+    }
+    return true;
+}
+
+// The shared chain gives the exact prefix. Only check that its emitted
+// statements still admit native labels without changing a transfer.
+function selection(tree: mut<Tree>, count: uint32, branch: If): Switch | null {
+    let parts = createList<Case>();
+    let value = branch.test;
+    let item = branch;
+    while (true) {
+        const test = tree.expressions.at(item.test);
+        if (!is<Binary>(test) || !test.operator.same(operatorEqual) || !arm(tree, item.yes)) return null;
+        const right = literal(tree.expressions.at(test.right));
+        if (!right && !literal(tree.expressions.at(test.left))) return null;
+        if (rowCount(parts) === 0) value = right ? test.left : test.right;
+        appendRow(parts, new Case(right ? test.right : test.left, item.yes, null));
+        if (rowCount(parts) === count) break;
+        const next = item.no;
+        if (next === null || next.count !== 1) return null;
+        const row = tree.statement(next, 0);
+        if (!is<If>(row)) return null;
+        item = row;
+    }
+    if (!arm(tree, item.no)) return null;
+    let first = tree.cases.add(popRow(parts));
+    while (rowCount(parts) !== 0) {
+        const part = popRow(parts);
+        first = tree.cases.add(new Case(part.key, part.body, first));
+    }
+    return new Switch(value, first, item.no);
+}
+
+export function branch(frame: mut<Frame>, test: ExpressionId, yes: IdList<Statement>, no: IdList<Statement>, count: uint32): void {
+    const known = frame.link.tree.expressions.at(test);
+    if (is<TruthLiteral>(known)) {
+        const block = known.value ? frame.link.tree.block(yes) : frame.link.tree.block(no);
+        if (block.count !== 0) frame.statement(new Group(null, block));
         return;
     }
-    if (yes.count() === 0) {
+    if (yes.count() === 0 && no.count() === 0) {
+        frame.effect(test);
+        return;
+    }
+    // An empty matching arm can still skip a long chain of alternatives.
+    const last = no.count() === 0 ? null : frame.link.tree.statementAt(no.at(no.count() - 1));
+    if (yes.count() === 0 && (last === null || !is<If>(last))) {
         const other = negated(frame.link.tree, test);
         const block = frame.link.tree.block(no);
         frame.statement(new If(other, block, null));
@@ -63,7 +105,10 @@ export function branch(frame: mut<Frame>, test: ExpressionId, yes: IdList<Statem
     }
     const first = frame.link.tree.block(yes);
     const second = no.count() === 0 ? null : frame.link.tree.block(no);
-    frame.statement(new If(test, first, second));
+    const row = new If(test, first, second);
+    const flat = count === 0 ? null : selection(frame.link.tree, count, row);
+    if (flat === null) frame.statement(row);
+    else frame.statement(flat);
 }
 
 // The loops around the operation that is translated, and their labels.
@@ -144,9 +189,9 @@ export function afterTest(body: IdList<Statement>): IdList<Statement> {
     return move(rest);
 }
 
-export function repeat(frame: mut<Frame>, label: Id<Label> | null, test: ExpressionId | null, step: ExpressionId | null, body: IdList<Statement>): void {
+export function repeat(frame: mut<Frame>, label: Id<Label> | null, test: ExpressionId | null, step: ExpressionId | null, body: IdList<Statement>, index: Id<Binding> | null): void {
     const block = frame.link.tree.block(body);
-    frame.statement(new Repeat(label, test, step, block));
+    frame.statement(new Repeat(label, test, step, block, index));
 }
 
 export function doWhile(frame: mut<Frame>, label: Id<Label> | null, body: IdList<Statement>, test: ExpressionId): void {
@@ -161,31 +206,6 @@ export function separated(tree: mut<Tree>, label: Id<Label>, body: IdList<Statem
     result.append(tree.addStatement(new Group(label, block)));
     for (let position: uint32 = 0; position < step.count(); position += 1) result.append(step.at(position));
     return move(result);
-}
-
-function numberIs(source: Source, id: ConstantId, value: uint32): boolean {
-    const row = source.program.value(id);
-    return is<ScalarConstant>(row) && row.value.bits.high === 0 && row.value.bits.low === value;
-}
-
-function uses(rows: Body, operand: Operand, slot: SlotId): boolean {
-    if (!is<Id<Place>>(operand)) return false;
-    const root = wholeSlot(rows, operand);
-    return root !== null && root.same(slot);
-}
-
-function unitStep(source: Source, loop: Loop, index: SlotId): boolean {
-    const rows: borrow<Body> = source.code.body;
-    const scope = rows.row(rows.operation(loop.step, 0)).operation;
-    if (!is<Scope>(scope) || scope.body.count !== 2) return false;
-    const add = rows.row(rows.operation(scope.body, 0)).operation;
-    const write = rows.row(rows.operation(scope.body, 1)).operation;
-    if (!is<Arithmetic>(add) || !add.operator.same(opAdd) || add.fails || !uses(rows, add.left, index)) return false;
-    const one = add.right;
-    if (is<Id<Place>>(one) || !numberIs(source, one, 1)) return false;
-    if (!is<Write>(write) || !uses(rows, write.place, index)) return false;
-    const result = write.value;
-    return is<Id<Slot>>(result) && result.same(add.result);
 }
 
 // The local needs an initial write before its first test. The second write is the step.

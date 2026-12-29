@@ -1,3 +1,5 @@
+import { atomicElement } from "@types/builtins/orders";
+import { Word } from "@types/rows/carrier";
 import { Id } from "@base/identity/id";
 import { Cleanup, FieldPart } from "@core/storage/layout";
 import { is, type uint32 } from "@platform/core";
@@ -15,6 +17,10 @@ export function checkOwners(program: Program, layout: Layout): Refusal | null {
     for (let position: uint32 = 0; position < program.types.count(); position += 1) {
         const type = new Id<TypeRow>(position);
         if (!layout.shapes.closed(type)) continue;
+        const carrier = program.types.carrier(type);
+        if (carrier !== null && is<Word>(carrier.kind) && !atomicElement(program.types.kind(carrier.element), false)) {
+            return new Refusal(codeProvider, "JavaScript requires a boolean or integer word", null);
+        }
         const row = program.classLayout(type);
         if (row === null) continue;
         const category = row.form.category;
@@ -29,7 +35,7 @@ export function checkOwners(program: Program, layout: Layout): Refusal | null {
                 if (field.restricted) problem = " holds a value with a release in private native storage";
             }
         }
-        if (program.copies(type)) problem = " cannot be Copyable, because JavaScript does not copy an object of a library";
+        if (program.copies(type)) problem = " cannot implement Clone because JavaScript does not copy a library object";
         if (problem !== null) return new Refusal(codeProvider, concat(row.name, problem), siteOf(program, row.origin));
     }
     return null;

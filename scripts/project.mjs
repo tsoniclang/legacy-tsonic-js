@@ -5,39 +5,28 @@ import { copyFile, mkdir, readdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const word = value => typeof value === "boolean" ? value ? "yes" : "no" : value;
+// The generated platform source and the compiler interface files export one function per line.
+export const declaredFunctions = text => Array.from(text.matchAll(/^export (?:declare )?function (\w+)/gm), ([, name]) => name);
 
-function condition(api, project, place, value) {
-    const text = typeof value === "string" ? null : value.text;
-    api.stateRequires(project, ...place, text === null ? value : "text", text);
-}
+const { nameAll } = await import(new URL("statements.mjs", import.meta.resolve("@tsonic/host/build")));
 
-// `place` is the id, "input", "result" or "receiver", and the position.
-function stateInput(api, project, place, row) {
-    for (const name of ["keeps", "escapes", "accepts"]) if (row[name] !== undefined) api.stateFact(project, ...place, name, word(row[name]));
-    if (row.writes !== undefined) api.stateWrites(project, ...place, ...row.writes);
-    if (row.requires !== undefined) condition(api, project, place, row.requires);
-    for (const how of row.calls?.length === 0 ? ["never"] : row.calls ?? []) api.stateCalls(project, ...place, how);
-}
+// These are the imports of the compiler package, including its platform declarations.
+export const compilerImports = ["lang:defaults", "lang:classes", "lang:capabilities", "lang:text"];
 
-// The functions of a module without a body: its text, and the content of its `<name>.rules.json`.
-function stateRules(api, project, instance, module, { text, rules }) {
-    const idOf = name => instance + "/" + module + "#" + name;
-    api.nameItems(project, instance, module, text);
-    for (const name of Object.keys(rules)) api.nameItem(project, name, idOf(name));
-    for (const [name, { thread, requires, receiver, inputs = [], result = [], ...facts }] of Object.entries(rules)) {
-        const id = idOf(name);
-        for (const [fact, value] of Object.entries(facts)) api.stateFact(project, id, "whole", 0, fact, word(value));
-        if (requires !== undefined) condition(api, project, [id, "whole", 0], requires);
-        if (thread !== undefined) api.stateThread(project, id, ...typeof thread === "string" ? [thread, 0] : ["input", thread.input]);
-        if (receiver !== undefined) stateInput(api, project, [id, "receiver", 0], receiver);
-        for (const [position, row] of inputs.entries()) stateInput(api, project, [id, "input", position], row);
-        for (const [position, row] of result.entries()) stateInput(api, project, [id, "result", position], row);
+function importsOf(api, project, instance, list) {
+    const file = "tsonic.json";
+    const text = JSON.stringify(list);
+    api.beginAutoImports(project, instance, file, 0, text.length);
+    let offset = 1;
+    for (const name of list) {
+        const end = offset + JSON.stringify(name).length;
+        api.useAmbient(project, instance, name, file, offset, end);
+        offset = end + 1;
     }
 }
 
-// Makes a project from sources { instance, module, bytes, named }. `named` is { text, rules } for a module with functions
-// without a body, or null.
+// Makes a project from sources { instance, module, bytes, named, autoImport? }.
+// Only a programmatic reader supplies named rows. Authored bytes carry their own contracts.
 //   source(instance, module)      the source of a path, or null
 //   library(instance, specifier)  the source that a name means, or null
 //   others(project, rows)         answers the names that are left
@@ -46,12 +35,21 @@ export async function collect(api, application, roots, { source = () => null, li
     api.limitSource(project, 4096, 64 * 1024 * 1024, 4_000_000, 200);
     api.limitAnalysis(project, 512, 500_000_000, 100_000);
     api.limitEvaluation(project, 10_000_000, 256, 32 * 1024 * 1024);
-    const add = ({ instance, module, bytes, named }) => {
+    if (others) api.nativeEnding(project, ".js");
+    const configured = new Set();
+    const add = ({ instance, module, bytes, named, autoImport }) => {
+        if (!configured.has(instance)) {
+            configured.add(instance);
+            if (autoImport !== undefined) importsOf(api, project, instance, autoImport);
+        }
         const key = instance + " " + module;
         if (added.has(key)) return;
         added.add(key);
         api.addModule(project, instance, module, bytes);
-        if (named !== null) stateRules(api, project, instance, module, named);
+        if (named !== null) {
+            const rows = named.map(([name, facts]) => ({ name, facts, id: instance + "/" + module + "#" + name }));
+            nameAll(api, project, { instance, module }, bytes.toString("utf8"), rows);
+        }
     };
     for (const row of roots) {
         add(row);

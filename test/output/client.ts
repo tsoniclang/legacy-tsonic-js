@@ -5,7 +5,6 @@ import { Error } from "tsonic/resources";
 import { appendRow, createList, rowAt, type List } from "@platform/list";
 import { JavaScriptFile } from "../../src/project/files.js";
 import { RuntimeFiles } from "../../src/runtime/files.js";
-import { JavaScriptExport } from "../../src/project/manifest.js";
 import { startModule } from "../../src/project/start.js";
 import { type PrintedModule, printModule } from "../../src/printer/module.js";
 import { Binding, Label } from "../../src/tree/binding.js";
@@ -14,7 +13,7 @@ import { Anonymous, ArrayBuild, Arrow, Assign, Binary, Choice, Create, Element, 
     Reference, Sequence, Unary, YieldValue, type Expression } from "../../src/tree/expression.js";
 import { intrinsicArray, intrinsicImul } from "../../src/tree/intrinsic.js";
 import { FloatLiteral, IntegerLiteral, keywordEmpty, keywordNull, keywordThis, TextLiteral, TruthLiteral, WideLiteral } from "../../src/tree/literal.js";
-import { runtimeBounds, runtimeLock, runtimeShare } from "../../src/runtime/catalog.js";
+import { runtimeBounds, runtimeExchange, machineAllocate } from "../../src/runtime/catalog.js";
 import { Mark } from "../../src/tree/mark.js";
 import { ConstantItem, Export, FunctionItem, Import, Reexport, StartItem } from "../../src/tree/module.js";
 import { type BinaryOperator, type UnaryOperator, operatorAdd, operatorSubtract, operatorMultiply, operatorDivide,
@@ -40,7 +39,7 @@ export class Builder {
     blocks: Rows<Block>;
 
     constructor() {
-        this.tree = new Tree();
+        this.tree = new Tree("main.ts");
         this.values = new IdList<Expression>();
         this.fields = new IdList<FieldValue>();
         this.parameters = new IdList<Binding>();
@@ -97,7 +96,7 @@ function unaryOperator(text: string): UnaryOperator {
 export function createBuilder(): Builder { return new Builder(); }
 export function print(builder: Builder): PrintedModule { return printModule(builder.tree); }
 // What is added from now on comes from this place, or from none for zero.
-export function mark(builder: mut<Builder>, line: uint32, column: uint32): uint32 { return builder.tree.mark(new Mark(line, column)); }
+export function mark(builder: mut<Builder>, line: uint32, column: uint32, source: string): uint32 { return builder.tree.mark(new Mark(source, line, column)); }
 export function from(builder: mut<Builder>, number: uint32): void { builder.tree.from(number); }
 
 export function gatherValue(builder: mut<Builder>, id: uint32): void { builder.values.append(expression(id)); }
@@ -200,7 +199,7 @@ export function array(builder: mut<Builder>): uint32 {
 export function object(builder: mut<Builder>): uint32 {
     const items = builder.tree.fields.run(builder.fields);
     builder.fields.clear();
-    return builder.tree.expressions.add(new ObjectBuild(items)).position;
+    return builder.tree.expressions.add(new ObjectBuild(items, null)).position;
 }
 export function arrow(builder: mut<Builder>, body: uint32): uint32 {
     const routine = takeRoutine(builder, body);
@@ -239,7 +238,7 @@ export function branch(builder: mut<Builder>, test: uint32, yes: uint32, no: uin
     return builder.tree.addStatement(row).position;
 }
 export function repeat(builder: mut<Builder>, label: uint32 | null, test: uint32 | null, step: uint32 | null, body: uint32): uint32 {
-    const row = new Repeat(target(label), optional(test), optional(step), block(builder, body));
+    const row = new Repeat(target(label), optional(test), optional(step), block(builder, body), null);
     return builder.tree.addStatement(row).position;
 }
 export function doWhile(builder: mut<Builder>, label: uint32 | null, body: uint32, test: uint32): uint32 {
@@ -306,15 +305,14 @@ class Project {
 
 export function start(entry: string, name: string, waits: boolean): Project {
     let made = new Project();
-    const main = new JavaScriptExport(entry, null, name, createList<string>(), "Direct");
-    const file = startModule(main, waits);
-    appendRow(made.files, file);
+    const file = startModule(entry, name, waits);
+    appendRow(made.files, move(file));
     return move(made);
 }
 export function useRuntime(project: mut<Project>): void {
-    project.runtime.use(runtimeLock.file);
+    project.runtime.use(runtimeExchange.file);
     project.runtime.use(runtimeBounds.file);
-    project.runtime.use(runtimeShare.file);
+    project.runtime.use(machineAllocate.file);
 }
 export function filePath(project: Project, position: uint32): string { return rowAt(project.files, position).path; }
 export function fileText(project: Project, position: uint32): string { return rowAt(project.files, position).text; }

@@ -5,10 +5,10 @@ export type JavaScriptOptions = Handle<"JavaScriptOptions"> & { test: boolean };
 
 export type TargetProfile = "Node" | "NodeWorker";
 export type TargetPassing = "Direct" | "Location";
-export type TargetCode = "JS_ATTR" | "JS_ASYNC01" | "JS_ASYNC02" | "JS_ASYNC03" | "JS_EXPORT" | "JS_PROVIDER" | "JS_LIMIT" | "JS_INTERNAL";
-export type LinkForm = "native" | "native new" | "function" | "new" | "read" | "write" | "base" | "make";
-export type LinkAccess = "named" | "member" | "default" | "object";
-export type LinkConversion = "same" | "text" | "error" | "bytes" | "data" | "null" | "undefined" | "list" | "task" | "promise" | "function" | "rest" | "union";
+export type TargetCode = "JS_ATTR" | "JS_ASYNC01" | "JS_ASYNC02" | "JS_EXPORT" | "JS_PROVIDER" | "JS_LIMIT" | "JS_INTERNAL";
+export type LinkForm = "native" | "native new" | "function" | "new" | "read" | "write" | "make";
+export type LinkAccess = "named" | "member" | "object";
+export type LinkConversion = "same" | "text" | "error" | "bytes" | "data" | "null" | "undefined" | "list" | "task" | "promise" | "function" | "rest" | "spread" | "unknown" | "union";
 
 export interface ExternalSite {
     readonly id: string;
@@ -22,15 +22,23 @@ export interface ExternalSite {
     readonly plain: boolean;
     readonly locations: boolean;
     readonly arity: number;
+    readonly runtime: string | null;
+    readonly foreign: boolean;
 }
-// `source` is the path of the source file as messages show it, and `mappings` the field of a source map with this one source.
-export interface JavaScriptFile { readonly path: string; readonly text: string; readonly source: string | null; readonly mappings: string }
+// The paths in source-index order, or null for a file without a source map.
+export interface JavaScriptFile { readonly path: string; readonly text: string; readonly sources: readonly string[] | null; readonly mappings: string }
+export interface TakeBack {
+    readonly entry: number;
+    readonly parameter: number;
+    readonly path: readonly string[];
+}
 export interface JavaScriptExport {
     readonly module: string;
     readonly types: string | null;
     readonly name: string;
     readonly parameters: readonly TargetPassing[];
     readonly result: TargetPassing;
+    readonly takeBack: readonly TakeBack[];
 }
 export interface JavaScriptBinding {
     readonly id: string;
@@ -50,6 +58,7 @@ export interface Refusal {
     readonly code: TargetCode;
     readonly message: string;
     readonly site: { readonly instance: string; readonly source: string; readonly start: number } | null;
+    readonly related: Refusal["site"];
 }
 // A mistake in this repository. The diagnostic says what was written.
 export interface InternalError { readonly diagnostic: Refusal; readonly cause: Error }
